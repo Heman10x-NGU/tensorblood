@@ -1,3 +1,634 @@
 namespace tensorblood
-// STUB(T1F)
-pub fn draw(_a: App, mut v: ui.View<Msg>) { v.col("root", ui.Box {}) { mut v => v.text("t", "tensorblood", ui.StyleId.none()) } }
+
+const vw_BG: u32 = 0x0A0A0Au32
+const vw_PANEL: u32 = 0x121212u32
+const vw_LINE: u32 = 0x333333u32
+const vw_TEXT: u32 = 0xF2F2F2u32
+const vw_DIM: u32 = 0x8C8C8Cu32
+const vw_RED: u32 = 0xFF5C7Au32
+const vw_HOT: u32 = 0xFFD23Fu32
+/// Rows in the tooltip and dots on the chart. Twelve dots stay far under the 256-stroke canvas cap.
+const vw_HITS: u64 = 12
+const vw_TIP_W: f32 = 372.0
+const vw_TIP_ROW: f32 = 16.0
+
+/// This frame's styles. A `StyleId` is only valid for the frame that made it.
+@derive(Copy)
+struct vw_Skin {
+    text: ui.StyleId
+    dim: ui.StyleId
+    red: ui.StyleId
+    hot: ui.StyleId
+    title: ui.StyleId
+    tick_y: ui.StyleId
+    tick_x: ui.StyleId
+    unit: ui.StyleId
+    button: ui.StyleId
+    active: ui.StyleId
+    page: ui.StyleId
+    panel: ui.StyleId
+    card: ui.StyleId
+    tip: ui.StyleId
+    clip: ui.StyleId
+}
+
+fn vw_font(pt: f32, align: ui.TextAlign) -> ui.Font { ui.Font { size_pt: pt, face: ui.FACE_TABULAR_MONO, align } }
+
+fn vw_ink(mut v: ui.View<Msg>, rgb: u32, pt: f32, align: ui.TextAlign) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(ui.Color.from_rgb(rgb, 1.0)), font: vw_font(pt, align), corners: .Sharp })
+}
+
+fn vw_plate(mut v: ui.View<Msg>, rgb: u32, border: f32) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(ui.Color.from_rgb(rgb, 1.0)), border: .Some(ui.Color.from_rgb(vw_LINE, 1.0)), border_w: border, corners: .Sharp, clip_children: true })
+}
+
+fn vw_key(mut v: ui.View<Msg>, bg: u32, ink: u32) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(bg, 1.0))
+        color: .Some(ui.Color.from_rgb(ink, 1.0))
+        border: .Some(ui.Color.from_rgb(vw_LINE, 1.0))
+        hover_border: .Some(ui.Color.from_rgb(vw_TEXT, 1.0))
+        border_w: 1.0
+        corners: .Sharp
+        pad: ui.Insets { left: 1.0, right: 1.0 }
+        font: vw_font(10.0, .Center)
+    })
+}
+
+fn vw_skin(mut v: ui.View<Msg>) -> vw_Skin {
+    vw_Skin {
+        text: vw_ink(mut v, vw_TEXT, 11.0, .Left)
+        dim: vw_ink(mut v, vw_DIM, 11.0, .Left)
+        red: vw_ink(mut v, vw_RED, 11.0, .Left)
+        hot: vw_ink(mut v, vw_HOT, 11.0, .Left)
+        title: v.style(ui.Style { color: .Some(ui.Color.from_rgb(vw_TEXT, 1.0)), font: ui.Font { size_pt: 12.0, face: ui.FACE_BOLD } })
+        tick_y: vw_ink(mut v, vw_DIM, 9.0, .Right)
+        tick_x: vw_ink(mut v, vw_DIM, 9.0, .Center)
+        unit: vw_ink(mut v, vw_DIM, 9.0, .Left)
+        button: vw_key(mut v, vw_BG, vw_TEXT)
+        active: vw_key(mut v, vw_TEXT, vw_BG)
+        page: vw_plate(mut v, vw_BG, 0.0)
+        panel: vw_plate(mut v, vw_PANEL, 0.0)
+        card: vw_plate(mut v, vw_PANEL, 1.0)
+        tip: vw_plate(mut v, 0x000000u32, 1.0)
+        clip: v.style(ui.Style { clip_children: true, corners: .Sharp })
+    }
+}
+
+/// At most `n` characters of untrusted text on one line, cut in the middle: names differ at both ends.
+fn vw_fit(s: str, n: u64) -> str {
+    let cs: Vec<u32> = []
+    for c in s.chars() { cs.push(if c < 32u32 || (c >= 127u32 && c < 160u32) { 0x20u32 } else { c }) }
+    let out = ""
+    if cs.len() <= n {
+        for c in cs { out.push_scalar(c) }
+        return out
+    }
+    if n == 0 { return out }
+    let head = n / 2
+    for i in 0..head { out.push_scalar(cs[i]) }
+    out.push_scalar(0x2026u32)
+    for i in (cs.len() - (n - 1 - head))..cs.len() { out.push_scalar(cs[i]) }
+    out
+}
+
+fn vw_tag(a: App, t: tb_core.TagId, n: u64) -> str {
+    if t.ix.to_u64() >= a.store.tags.len() { return "" }
+    vw_fit(std.text.from_utf8_lossy(a.store.tags[t.ix.to_u64()]), n)
+}
+
+fn vw_chars(w: f32) -> u64 { if w > 7.0 { (w / 7.0).to_u64() } else { 0 } }
+
+/// Drops the zeros a fixed number of decimals leaves behind, keeping any exponent.
+fn vw_trim(s: str) -> str {
+    let e = s.len()
+    for i in 0..s.len() { if s.byte(i) == 'e' { e = i } }
+    let dot = false
+    for i in 0..e { if s.byte(i) == '.' { dot = true } }
+    let k = e
+    if dot {
+        while k > 0 && s.byte(k - 1) == '0' { k -= 1 }
+        if k > 0 && s.byte(k - 1) == '.' { k -= 1 }
+    }
+    "${s[0..k]}${s[e..s.len()]}"
+}
+
+/// Five significant digits.
+fn vw_num(x: f64) -> str {
+    if !std.f64.is_finite(x) || x == 0.0 { return if x == 0.0 { "0" } else { std.text.fmt_f64_fixed(x, 0) } }
+    let m = std.f64.abs(x)
+    if m >= 1000000.0 || m < 0.001 { return vw_trim(std.text.fmt_f64_sci(x, 4)) }
+    vw_trim(std.text.fmt_f64_fixed(x, if m >= 10000.0 { 0 } else if m >= 1000.0 { 1 } else if m >= 100.0 { 2 } else if m >= 10.0 { 3 } else if m >= 1.0 { 4 } else if m >= 0.1 { 5 } else if m >= 0.01 { 6 } else { 7 }))
+}
+
+/// A tick label with just enough digits to tell it from a neighbor `gap` away.
+fn vw_tick(x: f64, gap: f64) -> str {
+    if !std.f64.is_finite(x) || x == 0.0 || !(gap > 0.0) { return vw_num(x) }
+    let m = std.f64.abs(x)
+    // A tick that should be zero but carries rounding noise.
+    if m < gap * 0.000001 { return "0" }
+    if m >= 1000000.0 || m < 0.001 {
+        return vw_trim(std.text.fmt_f64_sci(x, std.f64.clamp(std.f64.ceil(std.f64.log10(m / gap)) + 1.0, 0.0, 15.0).to_u64()))
+    }
+    vw_trim(std.text.fmt_f64_fixed(x, std.f64.clamp(std.f64.ceil(-std.f64.log10(gap)) + 1.0, 0.0, 15.0).to_u64()))
+}
+
+fn vw_count(n: u64) -> str {
+    if n >= 1000000 { "${std.text.fmt_f64_fixed(n.to_f64() / 1000000.0, 1)}M" } else if n >= 10000 { "${std.text.fmt_f64_fixed(n.to_f64() / 1000.0, 1)}K" } else { "${n}" }
+}
+
+fn vw_two(n: i64) -> str { if n < 10 { "0${n}" } else { "${n}" } }
+
+/// Epoch seconds as UTC. `span` is the width of the axis in seconds; 0 asks for the full date and time.
+fn vw_time(t: f64, span: f64) -> str {
+    if !(t >= 0.0 && t < 253402300800.0) { return vw_num(t) }
+    let s = std.f64.floor(t).to_i64()
+    let clock = "${vw_two(s / 3600 % 24)}:${vw_two(s / 60 % 60)}"
+    if span > 0.0 && span < 60.0 { return "${clock}:${vw_trim(std.text.fmt_f64_fixed(t - (s - s % 60).to_f64(), 2))}" }
+    if span > 0.0 && span < 86400.0 { return "${clock}:${vw_two(s % 60)}" }
+    // Days to a civil date, counting years from March so a leap day comes last.
+    let z = s / 86400 + 719468
+    let era = z / 146097
+    let doe = z % 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    if span > 0.0 { return "${vw_two(month)}-${vw_two(day)} ${clock}" }
+    let year = yoe + era * 400 + (if month <= 2 { 1 } else { 0 })
+    "${year}-${vw_two(month)}-${vw_two(day)} ${clock}:${vw_two(s % 60)}"
+}
+
+fn vw_rgb(run: tb_core.RunId) -> u32 { tb_core.PALETTE[run.ix.to_u64() % tb_core.PALETTE.len()] }
+
+/// The directory being watched, read back from the first loaded file: `root/run name/file`.
+fn vw_root(a: App) -> str {
+    for i in 0..std.num.min(a.files.len(), a.store.runs.len()) {
+        if a.files[i].len() == 0 { continue }
+        let dir = try { std.path.parent(a.files[i][0].path)? } catch { _ => "" }
+        let tail = "/${a.store.runs[i].name}"
+        if dir.len() > tail.len() && dir.ends_with(tail) { return dir[0..dir.len() - tail.len()].clone() }
+        return dir
+    }
+    ""
+}
+
+/// One shown run at the pointer.
+@derive(Copy)
+struct vw_Hit { run: tb_core.RunId, step: i64, x: f64, raw: f32, y: f64, px: f32, py: f32, dot: bool, dist: f32 }
+
+/// The smoothed value at `i`, by the EMA of `curves.blood`. It starts where older points weigh less than 1e-9
+/// in total, so its cost does not grow with the length of the run.
+fn vw_smooth(vals: [f32], i: u64, w: f64) -> f64 {
+    let y = vals[i].to_f64()
+    if !(w > 0.0 && w < 1.0) || !std.f64.is_finite(y) { return y }
+    let left = std.f64.ceil(-20.8 / std.f64.ln(w)).to_u64() + 1
+    let at = i + 1
+    while at > 0 && left > 0 {
+        at -= 1
+        if std.f32.is_finite(vals[at]) { left -= 1 }
+    }
+    let last = 0.0
+    let rest = 1.0
+    for k in at..=i {
+        let p = vals[k].to_f64()
+        if std.f64.is_finite(p) {
+            last = last * w + (1.0 - w) * p
+            rest = rest * w
+        }
+    }
+    last / (1.0 - rest)
+}
+
+/// Nearest to the pointer first; runs with nothing to point at go last, and ties keep run order.
+fn vw_rank(mut hits: Vec<vw_Hit>) {
+    hits.sort_by(|p, q| if p.dist < q.dist { Ordering.Less } else if p.dist > q.dist { Ordering.Greater } else if p.run.ix < q.run.ix { Ordering.Less } else if p.run.ix > q.run.ix { Ordering.Greater } else { Ordering.Equal })
+}
+
+/// Every shown run of the hovered chart, ranked.
+fn vw_hits(a: App) -> Vec<vw_Hit> {
+    let out: Vec<vw_Hit> = []
+    let .Some(p) = a.hover else { return out }
+    let t = p.tile.to_u64()
+    if a.drag is .Some(_) || t >= a.tiles.len() || t >= a.tile_views.len() { return out }
+    let r = a.tiles[t]
+    let vp = a.tile_views[t]
+    let at = vp.x0 + p.x.to_f64() / r.w.to_f64() * (vp.x1 - vp.x0)
+    for i in 0..a.store.runs.len() {
+        let run = tb_core.RunId { ix: i.to_u32() }
+        if !a.store.shown(run) { continue }
+        let .Some(k) = a.store.series_ix(run, a.tile_tags[t]) else { continue }
+        let .Some(n) = tb_core.nearest(a.store.runs[i].data.series[k], a.xaxis, at) else { continue }
+        let y = vw_smooth(a.store.runs[i].data.series[k].vals, n, a.smooth.to_f64())
+        let x = a.store.runs[i].data.series[k].x_at(n, a.xaxis)
+        let hit = vw_Hit { run, step: a.store.runs[i].data.series[k].step(n), x, raw: a.store.runs[i].data.series[k].vals[n], y, px: 0.0, py: 0.0, dot: false, dist: 3.0e38 }
+        if vp.y0 <= vp.y1 && std.f64.is_finite(y) {
+            if tb_core.to_px(vp, r.w.to_u32(), r.h.to_u32(), x, y) is .Some(q) {
+                hit.px = q.x
+                hit.py = q.y
+                hit.dot = q.x >= 0.0 && q.x <= r.w && q.y >= 0.0 && q.y <= r.h
+                hit.dist = std.f32.abs(q.y - p.y)
+            }
+        }
+        out.push(hit)
+    }
+    vw_rank(mut out)
+    out
+}
+
+/// The most ticks that fit on the x and y axis of a plot, for `tb_core.ticks`. Grid lines must use the same
+/// numbers, or they will not line up with the labels.
+pub fn tick_budget(r: TileRect) -> (u64, u64) {
+    (std.num.max((r.w / 84.0).to_u64(), 2), std.num.max((r.h / 40.0).to_u64(), 2))
+}
+
+/// For `ui.Cmds.focus`, when `Msg.FilterFocus` arrives.
+pub fn filter_field_id() -> ui.Id { ui.key("root").child("page").child("body").child("side").child("filter") }
+
+fn vw_pad(l: f32, t: f32) -> ui.Insets { ui.Insets { left: l, top: t } }
+
+fn vw_pick(mut v: ui.View<Msg>, sk: vw_Skin, key: str, label: str, w: f32, on: bool, move m: Msg) {
+    v.button_box(key, label, .Fixed(w), .Fixed(20.0), if on { sk.active } else { sk.button }, move m)
+}
+
+/// Relative and wall time say nothing when every point carries the same clock.
+fn vw_clock(a: App) -> bool {
+    let seen = false
+    for t in a.tile_tags {
+        if a.store.x_extent(t, .Wall) is .Some((lo, hi)) {
+            if lo < hi { return true }
+            seen = true
+        }
+    }
+    !seen
+}
+
+fn vw_status(a: App, sk: vw_Skin, mut v: ui.View<Msg>) {
+    let points: u64 = 0
+    let corrupt: u64 = 0
+    let bad: u64 = 0
+    for i in 0..a.store.runs.len() {
+        points += a.store.runs[i].data.stats.scalars.saturating_sub(a.store.runs[i].data.stats.purged)
+        corrupt += a.store.runs[i].data.stats.corrupt_files
+        bad += a.store.runs[i].data.stats.bad_lines
+    }
+    let stats = "${a.store.runs.len()} RUNS  ${a.store.tags.len()} TAGS  ${vw_count(points)} PTS"
+    let load = if a.loading > 0 { "LOADING ${a.loading}" } else { "" }
+    let warn = if corrupt + bad > 0 { "${corrupt} CORRUPT  ${bad} BAD LINES" } else { "" }
+    let time = "${std.text.fmt_f64_fixed(a.frame_us.to_f64() / 1000.0, 1)} MS"
+    // Fixed widths, so the text can never push a neighbor out of the window.
+    let used = 96.0
+    for n in [stats.len(), load.len(), warn.len(), time.len()] { if n > 0 { used += n.to_f32() * 7.0 + 12.0 } }
+    let room = std.f32.max(a.win_w - used - 28.0, 0.0)
+    v.row("status", ui.Box { h: .Fixed(32.0), gap: 12.0, align: .Center, pad: ui.Insets { left: 8.0, right: 8.0 }, style: sk.clip }) { mut v =>
+        v.text_box("name", "TENSORBLOOD", .Fixed(96.0), .Fixed(20.0), sk.title)
+        v.text_box("dir", vw_fit(vw_root(a), vw_chars(room)), .Fill, .Fixed(20.0), sk.dim)
+        if warn.len() > 0 { v.text_box("warn", warn, .Fixed(warn.len().to_f32() * 7.0), .Fixed(20.0), sk.red) }
+        if load.len() > 0 { v.text_box("load", load, .Fixed(load.len().to_f32() * 7.0), .Fixed(20.0), sk.hot) }
+        v.text_box("stats", stats, .Fixed(stats.len().to_f32() * 7.0), .Fixed(20.0), sk.text)
+        v.text_box("time", time, .Fixed(time.len().to_f32() * 7.0), .Fixed(20.0), sk.dim)
+    }
+}
+
+fn vw_controls(a: App, sk: vw_Skin, mut v: ui.View<Msg>) {
+    let clock = vw_clock(a)
+    let off = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0x4A4A4Au32, 1.0)), border: .Some(ui.Color.from_rgb(0x222222u32, 1.0)), border_w: 1.0, corners: .Sharp, font: vw_font(10.0, .Center) })
+    v.row("controls", ui.Box { h: .Fixed(32.0), gap: 4.0, align: .Center, pad: ui.Insets { left: 8.0, right: 8.0 }, style: sk.clip }) { mut v =>
+        vw_pick(mut v, sk, "scalars", "SCALARS", 62.0, a.tab is .Scalars, .SetTab { tab: .Scalars })
+        vw_pick(mut v, sk, "hparams", "HPARAMS", 62.0, a.tab is .HParams, .SetTab { tab: .HParams })
+        v.text_box("smooth_n", "SMOOTH ${std.text.fmt_f64_fixed(a.smooth.to_f64(), 3)}", .Fixed(88.0), .Fixed(20.0), sk.dim)
+        let track = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(vw_BG, 1.0)), border: .Some(ui.Color.from_rgb(vw_LINE, 1.0)), hover_border: .Some(ui.Color.from_rgb(vw_TEXT, 1.0)), border_w: 1.0, corners: .Sharp, clip_children: true })
+        let fill = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(vw_TEXT, 1.0)), corners: .Sharp })
+        v.row("smooth", ui.Box { w: .Fixed(84.0), h: .Fixed(14.0), style: track }) { mut v =>
+            v.rect("fill", ui.Box { w: .Fixed(84.0 * a.smooth / 0.999), h: .Fixed(14.0), style: fill })
+        }
+        v.on_drag(|e: ui.DragEvent| -> Option<Msg> {
+            if e.kind is .Cancel || !(e.rect.w > 0.0) { return .None }
+            .Some(Msg.Smooth { w: std.f32.clamp((e.x - e.rect.x) / e.rect.w, 0.0, 1.0) * 0.999 })
+        })
+        v.on_key(.Left, ui.Mods {}, .Smooth { w: a.smooth - 0.05 })
+        v.on_key(.Right, ui.Mods {}, .Smooth { w: a.smooth + 0.05 })
+        v.describe_range(a.smooth, 0.0, 0.999, true, true)
+        v.text_box("x", " X", .Fixed(18.0), .Fixed(20.0), sk.dim)
+        vw_pick(mut v, sk, "x_step", "STEP", 36.0, a.xaxis is .Step, .SetX { axis: .Step })
+        if clock {
+            vw_pick(mut v, sk, "x_rel", "REL", 32.0, a.xaxis is .Relative, .SetX { axis: .Relative })
+            vw_pick(mut v, sk, "x_wall", "WALL", 36.0, a.xaxis is .Wall, .SetX { axis: .Wall })
+        } else {
+            v.text_box("x_rel_off", "REL", .Fixed(32.0), .Fixed(20.0), off)
+            v.text_box("x_wall_off", "WALL", .Fixed(36.0), .Fixed(20.0), off)
+        }
+        v.text_box("y", " Y", .Fixed(18.0), .Fixed(20.0), sk.dim)
+        vw_pick(mut v, sk, "y_lin", "LIN", 32.0, a.yscale is .Linear, .SetY { scale: .Linear })
+        vw_pick(mut v, sk, "y_log", "LOG", 32.0, a.yscale is .Log10, .SetY { scale: .Log10 })
+        vw_pick(mut v, sk, "reset", "RESET", 48.0, false, .ResetZoom)
+    }
+}
+
+fn vw_side(a: App, sk: vw_Skin, side: f32, mut v: ui.View<Msg>) {
+    let matched: u64 = 0
+    for i in 0..a.store.runs.len() { if a.store.runs[i].matched { matched += 1 } }
+    let inner = side - 16.0
+    let field = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(vw_BG, 1.0)), color: .Some(ui.Color.from_rgb(vw_TEXT, 1.0)), border: .Some(ui.Color.from_rgb(if a.filter_ok { vw_LINE } else { vw_RED }, 1.0)), border_w: 1.0, corners: .Sharp, font: vw_font(11.0, .Left) })
+    v.col("side", ui.Box { w: .Fixed(side), h: .Fill, gap: 4.0, pad: ui.Insets.all(8.0), style: sk.panel }) { mut v =>
+        v.text_box("filter_l", "/ FILTER RUNS (REGEX)", .Fixed(inner), .Fixed(16.0), sk.dim)
+        v.field("filter", "Filter runs by regex", a.filter, ui.FieldSpec { w: .Fixed(inner), h: .Fixed(24.0), style: field }, |move text| .Filter { text })
+        if a.filter_ok {
+            v.text_box("matched", "${matched} OF ${a.store.runs.len()} RUNS", .Fixed(inner), .Fixed(16.0), sk.dim)
+        } else {
+            v.text_box("bad", vw_fit("BAD REGEX, KEPT THE LAST", vw_chars(inner)), .Fixed(inner), .Fixed(16.0), sk.red)
+        }
+        v.row("bulk", ui.Box { w: .Fixed(inner), h: .Fixed(20.0), gap: 4.0 }) { mut v =>
+            vw_pick(mut v, sk, "all", "ALL", 48.0, false, .AllRuns { on: true })
+            vw_pick(mut v, sk, "none", "NONE", 48.0, false, .AllRuns { on: false })
+        }
+        v.scroll("runs", ui.Box { w: .Fixed(inner), h: .Fill }) { mut v =>
+            for i in 0..a.store.runs.len() {
+                if !a.store.runs[i].matched { continue }
+                vw_run(a, sk, i, inner, mut v)
+            }
+        }
+    }
+}
+
+fn vw_run(a: App, sk: vw_Skin, i: u64, inner: f32, mut v: ui.View<Msg>) {
+    let run = tb_core.RunId { ix: i.to_u32() }
+    let on = a.store.runs[i].visible
+    let ink = ui.Color.from_rgb(vw_rgb(run), 1.0)
+    let box = v.style(ui.Style { bg: if on { .Some(ink) } else { .None }, border: .Some(ink), border_w: 1.0, corners: .Sharp })
+    let row = v.style(ui.Style { hover_bg: .Some(ui.Color.from_rgb(0x242424u32, 1.0)), corners: .Sharp })
+    let broken = a.store.runs[i].data.stats.corrupt_files > 0
+    let name_w = inner - 10.0 - 40.0 - 12.0
+    let name = vw_fit(a.store.runs[i].name, vw_chars(name_w) - (if broken { 2 } else { 0 }))
+    v.row_ix(i, ui.Box { w: .Fixed(inner), h: .Fixed(22.0), gap: 6.0, align: .Center, style: row }) { mut v =>
+        v.on_click(.ToggleRun { run })
+        v.describe_switch(on)
+        v.rect("box", ui.Box { w: .Fixed(10.0), h: .Fixed(10.0), style: box })
+        v.text_box("name", if broken { "! ${name}" } else { name }, .Fixed(name_w), .Fixed(20.0), if broken { sk.red } else if on && a.store.runs[i].loaded { sk.text } else { sk.dim })
+        v.button_box("solo", "SOLO", .Fixed(40.0), .Fixed(16.0), sk.button, .SoloRun { run })
+    }
+}
+
+/// Crosshair, dots and zoom box. Curves never go here: a canvas keeps only 256 strokes.
+fn vw_overlay(a: App, t: u64, hits: [vw_Hit], mut c: ui.canvas.Ctx) {
+    let r = a.tiles[t]
+    if a.drag is .Some(d) {
+        if d.pan || d.tile.to_u64() != t { return }
+        let x0 = std.f32.clamp(std.f32.min(d.x0, d.x1), 0.0, r.w)
+        let x1 = std.f32.clamp(std.f32.max(d.x0, d.x1), 0.0, r.w)
+        let y0 = std.f32.clamp(std.f32.min(d.y0, d.y1), 0.0, r.h)
+        let y1 = std.f32.clamp(std.f32.max(d.y0, d.y1), 0.0, r.h)
+        let p = [ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y0), ui.canvas.Pt.new(x1, y1), ui.canvas.Pt.new(x0, y1)]
+        let tint = ui.Color.from_rgb(vw_TEXT, 0.03)
+        c.tri_solid(p[0], p[1], p[2], tint, 0u32)
+        c.tri_solid(p[0], p[2], p[3], tint, 0u32)
+        for i in 0..4u64 { c.line(p[i], p[(i + 1) % 4], ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.from_rgb(vw_TEXT, 1.0) }) }
+        return
+    }
+    let .Some(p) = a.hover else { return }
+    let here = p.tile.to_u64() == t
+    // The x range is shared, so the same position on every chart is the same x.
+    let line = ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.from_rgb(vw_TEXT, if here { 0.55 } else { 0.25 }) }
+    c.line(ui.canvas.Pt.new(p.x, 0.0), ui.canvas.Pt.new(p.x, r.h), line)
+    if !here { return }
+    c.line(ui.canvas.Pt.new(0.0, p.y), ui.canvas.Pt.new(r.w, p.y), line)
+    // Farthest first, so the nearest run's dot ends up on top.
+    for i in 0..hits.len() {
+        let h = hits[hits.len() - 1 - i]
+        if !h.dot { continue }
+        let at = ui.canvas.Pt.new(h.px, h.py)
+        c.arc(at, 3.5, 0.0, 6.2831855, ui.canvas.StrokeStyle { width: 2.0, ink: ui.Color.from_rgb(vw_BG, 1.0) })
+        c.arc(at, 1.5, 0.0, 6.2831855, ui.canvas.StrokeStyle { width: 3.0, ink: ui.Color.from_rgb(vw_rgb(h.run), 1.0) })
+    }
+}
+
+fn vw_pointer(a: App, tile: u32, move e: ui.InputEvent) -> ui.Reply<Msg> {
+    let x = e.x
+    let y = e.y
+    let held = a.drag is .Some(_)
+    match e.kind {
+        .Down { button, clicks } => {
+            if !(button is .Left) { return .Pass }
+            if clicks == 2u32 { return .Send(.ResetZoom) }
+            .Send(.DragStart { tile, x, y, pan: e.mods.shift })
+        }
+        .Move => if held { .Send(.DragMove { tile, x, y }) } else { .Send(.Hover { tile, x, y }) }
+        .Up { button } => if held && button is .Left { .Send(.DragEnd { tile, x, y }) } else { .Pass }
+        .Cancel => .Send(.DragCancel)
+        .Leave => .Send(.HoverEnd)
+        .Wheel { dy, .. } => if dy == 0.0 { .Pass } else { .Send(.ZoomAt { tile, x, y, dy }) }
+        _ => .Pass
+    }
+}
+
+fn vw_x_label(a: App, x: f64, gap: f64, range: f64) -> str { if a.xaxis is .Wall { vw_time(x, range) } else { vw_tick(x, gap) } }
+
+fn vw_gap(ticks: Vec<f64>) -> f64 { if ticks.len() > 1 { std.f64.abs(ticks[1] - ticks[0]) } else { 0.0 } }
+
+fn vw_card(a: App, sk: vw_Skin, g: ss_Grid, t: u64, hits: [vw_Hit], mut v: ui.View<Msg>) {
+    let r = a.tiles[t]
+    let tag = a.tile_tags[t]
+    let vp = a.tile_views[t]
+    let big = a.expanded is .Some(_)
+    let (nx, ny) = tick_budget(r)
+    let xs: Vec<f64> = []
+    let ys: Vec<f64> = []
+    if vp.x0 < vp.x1 { tb_core.ticks(vp.x0, vp.x1, nx, .Linear, mut xs) }
+    if vp.y0 < vp.y1 { tb_core.ticks(vp.y0, vp.y1, ny, a.yscale, mut ys) }
+    v.col_ix(t, ui.Box { w: .Fixed(g.card_w), h: .Fixed(g.card_h), style: sk.card }) { mut v =>
+        v.row("head", ui.Box { w: .Fixed(g.card_w), h: .Fixed(ss_GUT_T), align: .Center, pad: vw_pad(8.0, 0.0) }) { mut v =>
+            v.text_box("tag", vw_tag(a, tag, vw_chars(g.card_w - 72.0)), .Fixed(g.card_w - 66.0), .Fixed(20.0), sk.text)
+            v.button_box("expand", if big { "CLOSE" } else { "OPEN" }, .Fixed(50.0), .Fixed(16.0), sk.button, .Expand { tag: if big { .None } else { .Some(tag) } })
+        }
+        v.row("mid", ui.Box { w: .Fixed(g.card_w), h: .Fixed(r.h) }) { mut v =>
+            v.stack("ys", ui.Box { w: .Fixed(ss_GUT_L), h: .Fixed(r.h) }) { mut v =>
+                for i in 0..ys.len() {
+                    let .Some(q) = tb_core.to_px(vp, r.w.to_u32(), r.h.to_u32(), vp.x0, ys[i]) else { continue }
+                    if !(q.y >= 0.0 && q.y <= r.h) { continue }
+                    let top = std.f32.clamp(q.y - 6.0, 0.0, r.h - 12.0)
+                    let label = if a.yscale is .Log10 { vw_num(ys[i]) } else { vw_tick(ys[i], vw_gap(ys)) }
+                    v.col_ix(i, ui.Box { w: .Fixed(ss_GUT_L), h: .Fixed(top + 12.0), pad: vw_pad(0.0, top) }) { mut v =>
+                        v.text_box("n", vw_fit(label, 9), .Fixed(ss_GUT_L - 5.0), .Fixed(12.0), sk.tick_y)
+                    }
+                }
+            }
+            v.stack("plot", ui.Box { w: .Fixed(r.w), h: .Fixed(r.h), style: sk.clip }) { mut v =>
+                if r.slot <= a.uploaded {
+                    v.image("image", ui.Size { w: r.w, h: r.h }, ui.ImageId.external(ui.ExternalSlot { raw: r.slot }))
+                } else {
+                    v.text_box("wait", "DRAWING", .Fixed(r.w), .Fixed(20.0), sk.dim)
+                }
+                v.canvas("over", ui.Size { w: r.w, h: r.h }, |mut c, _| { vw_overlay(a, t, hits, mut c) })
+            }
+            v.on_input(|move e| vw_pointer(a, t.to_u32(), move e))
+        }
+        // The labels share the full card width, so the first one can sit centered under the plot's left edge.
+        v.stack("low", ui.Box { w: .Fixed(g.card_w), h: .Fixed(ss_GUT_B) }) { mut v =>
+            v.text_box("unit", match a.xaxis { .Step => "  STEP", .Relative => "  HOURS", .Wall => "  UTC" }, .Fixed(ss_GUT_L), .Fixed(14.0), sk.unit)
+            for i in 0..xs.len() {
+                let label = vw_fit(vw_x_label(a, xs[i], vw_gap(xs), vp.x1 - vp.x0), 14)
+                let w = label.len().to_f32() * 6.0 + 4.0
+                let px = ((xs[i] - vp.x0) / (vp.x1 - vp.x0) * r.w.to_f64()).to_f32()
+                // A label that cannot be centered on its tick is left out: a shifted one would lie.
+                if !(px >= 0.0 && px <= r.w && px + w * 0.5 <= r.w + ss_GUT_R && w * 0.5 - px <= 26.0) { continue }
+                let left = ss_GUT_L + px - w * 0.5
+                v.row_ix(i, ui.Box { w: .Fixed(left + w), h: .Fixed(14.0), pad: vw_pad(left, 0.0) }) { mut v => v.text_box("n", label, .Fixed(w), .Fixed(14.0), sk.tick_x) }
+            }
+        }
+    }
+}
+
+fn vw_charts(a: App, sk: vw_Skin, w: f32, hits: [vw_Hit], mut v: ui.View<Msg>) {
+    let .Some(g) = a.ss_grid_now() else {
+        let why = if a.loading > 0 { "LOADING ${a.loading} RUNS" } else if a.store.tags.len() == 0 { "NO SCALARS FOUND" } else { "WINDOW TOO SMALL" }
+        v.col("empty", ui.Box { w: .Fixed(w), h: .Fill, pad: ui.Insets.all(16.0) }) { mut v => v.text_box("why", why, .Fill, .Fixed(20.0), sk.dim) }
+        return
+    }
+    v.col("grid", ui.Box { w: .Fixed(w), h: .Fill, gap: ss_GAP, pad: ui.Insets.all(ss_GAP), style: sk.clip }) { mut v =>
+        for y in 0..g.rows {
+            v.row_ix(y, ui.Box { h: .Fixed(g.card_h), gap: ss_GAP }) { mut v =>
+                for x in 0..g.cols {
+                    let t = y * g.cols + x
+                    // `tiles` is one `relayout` old, so it can be shorter than the grid.
+                    if t < g.count && t < a.tiles.len() { vw_card(a, sk, g, t, hits, mut v) }
+                }
+            }
+        }
+    }
+    // Outside a plot the wheel scrolls the grid.
+    v.on_input(|move e| {
+        if e.kind is .Wheel { dy, precise, .. } {
+            if g.last == 0 || std.f32.abs(dy) < (if precise { 16.0 } else { 0.01 }) { return .Pass }
+            return .Send(Msg.ScrollTiles { rows: if dy > 0.0 { 1 } else { -1 } })
+        }
+        .Pass
+    })
+}
+
+fn vw_hval(h: tb_core.HVal) -> str {
+    match h {
+        .Null => "null"
+        .Num { v } => vw_num(v)
+        .Flag { v } => if v { "true" } else { "false" }
+        .Text { v } => v.clone()
+    }
+}
+
+/// Shown runs down, differing keys across. Keys that do not fit continue in another block below.
+fn vw_hparams(a: App, sk: vw_Skin, w: f32, mut v: ui.View<Msg>) {
+    let keys = a.store.hparam_diff()
+    let runs: Vec<u64> = []
+    for i in 0..a.store.runs.len() { if a.store.shown(tb_core.RunId { ix: i.to_u32() }) { runs.push(i) } }
+    let name_w: f32 = 168.0
+    let cell_w: f32 = 112.0
+    let per = std.num.max(vw_chars((w - 32.0 - name_w) / cell_w * 7.0), 1)
+    let blocks = (keys.len() + per - 1) / per
+    v.scroll("table", ui.Box { w: .Fixed(w), h: .Fill, pad: ui.Insets.all(16.0) }) { mut v =>
+        v.text_box("note", if keys.len() == 0 { "NO HYPERPARAMETER DIFFERS ACROSS ${runs.len()} SHOWN RUNS" } else { "${keys.len()} HYPERPARAMETERS DIFFER ACROSS ${runs.len()} SHOWN RUNS" }, .Fill, .Fixed(24.0), sk.dim)
+        for b in 0..blocks {
+            let from = b * per
+            let to = std.num.min(from + per, keys.len())
+            v.col_ix(b, ui.Box { pad: ui.Insets { bottom: 16.0 } }) { mut v =>
+                v.row("keys", ui.Box { h: .Fixed(22.0), align: .Center, style: sk.card }) { mut v =>
+                    v.text_box("run", " RUN", .Fixed(name_w), .Fixed(20.0), sk.dim)
+                    for k in from..to {
+                        v.col_ix(k, ui.Box { w: .Fixed(cell_w) }) { mut v => v.text_box("k", vw_fit(keys[k], vw_chars(cell_w - 8.0)), .Fixed(cell_w - 8.0), .Fixed(20.0), sk.hot) }
+                    }
+                }
+                for i in runs {
+                    let run = tb_core.RunId { ix: i.to_u32() }
+                    let box = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(vw_rgb(run), 1.0)), corners: .Sharp })
+                    v.row_ix(i, ui.Box { h: .Fixed(22.0), align: .Center }) { mut v =>
+                        v.rect("box", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: box })
+                        v.text_box("run", " ${vw_fit(a.store.runs[i].name, vw_chars(name_w - 24.0))}", .Fixed(name_w - 8.0), .Fixed(20.0), sk.text)
+                        for k in from..to {
+                            let cell = "-"
+                            let has = false
+                            for h in 0..a.store.runs[i].data.hparams.len() {
+                                if a.store.runs[i].data.hparams[h].key == keys[k] {
+                                    cell = vw_hval(a.store.runs[i].data.hparams[h].val)
+                                    has = true
+                                }
+                            }
+                            v.col_ix(k, ui.Box { w: .Fixed(cell_w) }) { mut v => v.text_box("v", vw_fit(cell, vw_chars(cell_w - 8.0)), .Fixed(cell_w - 8.0), .Fixed(20.0), if has { sk.text } else { sk.dim }) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn vw_x_text(a: App, h: vw_Hit) -> str {
+    match a.xaxis { .Step => "${h.step}", .Relative => "${vw_num(h.x)}h", .Wall => vw_time(h.x, 1.0e9) }
+}
+
+/// Floats over the page, beside the pointer and always inside the window.
+fn vw_tooltip(a: App, sk: vw_Skin, hits: [vw_Hit], mut v: ui.View<Msg>) {
+    let .Some(p) = a.hover else { return }
+    if hits.len() == 0 { return }
+    let r = a.tiles[p.tile.to_u64()]
+    let n = std.num.min(hits.len(), vw_HITS)
+    let more = hits.len() - n
+    let h = (n + 1 + (if more > 0 { 1 } else { 0 })).to_f32() * vw_TIP_ROW + 12.0
+    let px = r.x + p.x
+    let py = r.y + p.y
+    let x = if px + 16.0 + vw_TIP_W <= a.win_w { px + 16.0 } else { px - 16.0 - vw_TIP_W }
+    let y = if py + 16.0 + h <= a.win_h { py + 16.0 } else { py - 16.0 - h }
+    x = std.f32.floor(std.f32.max(x, 0.0))
+    y = std.f32.floor(std.f32.max(std.f32.min(y, a.win_h - h), 0.0))
+    v.col("tip_at", ui.Box { w: .Fixed(x + vw_TIP_W), h: .Fixed(y + h), pad: vw_pad(x, y) }) { mut v =>
+        v.col("tip", ui.Box { w: .Fixed(vw_TIP_W), h: .Fixed(h), pad: ui.Insets.all(6.0), style: sk.tip }) { mut v =>
+            v.row("head", ui.Box { h: .Fixed(vw_TIP_ROW), align: .Center, gap: 6.0 }) { mut v =>
+                v.text_box("tag", vw_tag(a, a.tile_tags[p.tile.to_u64()], 18), .Fixed(134.0), .Fixed(14.0), sk.hot)
+                v.text_box("y", "SMOOTHED", .Fixed(66.0), .Fixed(14.0), sk.dim)
+                v.text_box("raw", "RAW", .Fixed(66.0), .Fixed(14.0), sk.dim)
+                v.text_box("x", match a.xaxis { .Step => "STEP", .Relative => "TIME", .Wall => "UTC" }, .Fixed(76.0), .Fixed(14.0), sk.dim)
+            }
+            for i in 0..n {
+                let q = hits[i]
+                let box = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(vw_rgb(q.run), 1.0)), corners: .Sharp })
+                let ink = if i == 0 { sk.text } else { sk.dim }
+                v.row_ix(i, ui.Box { h: .Fixed(vw_TIP_ROW), align: .Center, gap: 6.0 }) { mut v =>
+                    v.rect("box", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: box })
+                    v.text_box("run", vw_fit(a.store.runs[q.run.ix.to_u64()].name, 17), .Fixed(120.0), .Fixed(14.0), ink)
+                    v.text_box("y", vw_num(q.y), .Fixed(66.0), .Fixed(14.0), ink)
+                    v.text_box("raw", vw_num(q.raw.to_f64()), .Fixed(66.0), .Fixed(14.0), ink)
+                    v.text_box("x", vw_x_text(a, q), .Fixed(76.0), .Fixed(14.0), ink)
+                }
+            }
+            if more > 0 { v.text_box("more", "+${more} MORE RUNS", .Fill, .Fixed(vw_TIP_ROW), sk.dim) }
+        }
+    }
+}
+
+/// Declares the whole window from `a`. Reads no files and draws no curves.
+pub fn draw(a: App, mut v: ui.View<Msg>) {
+    let sk = vw_skin(mut v)
+    let all = vw_hits(a)
+    let near = std.num.min(all.len(), vw_HITS)
+    let side = ss_side(a.win_w)
+    let main_w = std.f32.max(a.win_w - side, 0.0)
+    v.stack("root", ui.Box { w: .Fixed(a.win_w), h: .Fixed(a.win_h), style: sk.page }) { mut v =>
+        v.key(.Char { ch: 0x2Fu32 }, ui.Mods {}, .FilterFocus)
+        v.key(.Char { ch: 0x71u32 }, ui.Mods { cmd: true }, .Quit)
+        v.key(.PageDown, ui.Mods {}, .ScrollTiles { rows: 1 })
+        v.key(.PageUp, ui.Mods {}, .ScrollTiles { rows: -1 })
+        if a.drag is .Some(_) { v.key(.Escape, ui.Mods {}, .DragCancel) } else if a.expanded is .Some(_) { v.key(.Escape, ui.Mods {}, .Expand { tag: .None }) }
+        v.col("page", ui.Box { w: .Fixed(a.win_w), h: .Fixed(a.win_h) }) { mut v =>
+            v.col("top", ui.Box { h: .Fixed(ss_TOP), style: sk.panel }) { mut v =>
+                vw_status(a, sk, mut v)
+                vw_controls(a, sk, mut v)
+            }
+            v.row("body", ui.Box { h: .Fill }) { mut v =>
+                vw_side(a, sk, side, mut v)
+                match a.tab {
+                    .Scalars => vw_charts(a, sk, main_w, all.view_of()[0..near], mut v)
+                    .HParams => vw_hparams(a, sk, main_w, mut v)
+                }
+            }
+        }
+        vw_tooltip(a, sk, all, mut v)
+    }
+}

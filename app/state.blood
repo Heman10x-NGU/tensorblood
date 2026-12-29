@@ -1,7 +1,357 @@
 namespace tensorblood
-// STUB(T1F)
-/// True: chart pixels are out of date.
-pub fn App.apply(mut _a: App, move _m: Msg) -> bool { false }
+
+// Window geometry in whole points, so every plot is a whole number of device pixels at any integer scale.
+// `view.blood` builds its boxes from the same numbers.
+const ss_TOP: f32 = 64.0
+const ss_GAP: f32 = 8.0
+const ss_GUT_L: f32 = 56.0
+const ss_GUT_T: f32 = 24.0
+const ss_GUT_R: f32 = 8.0
+const ss_GUT_B: f32 = 20.0
+const ss_CARD_W: f32 = 200.0
+const ss_CARD_H: f32 = 140.0
+const ss_MAX_COLS: u64 = 4
+const ss_MAX_ROWS: u64 = 3
+/// A drag shorter than this is a click with a shaky hand.
+const ss_DRAG_X: f32 = 4.0
+/// Below this height a box zooms x only, and y keeps fitting the data.
+const ss_DRAG_Y: f32 = 8.0
+const ss_WHEEL: f64 = 0.0025
+
+/// The visible part of the chart grid: `first` is the top row after clamping and `last` its largest value.
+@derive(Copy, Eq, Show)
+struct ss_Grid { cols: u64, rows: u64, first: u64, last: u64, count: u64, x: f32, y: f32, card_w: f32, card_h: f32 }
+
+fn ss_side(w: f32) -> f32 { if w < 1000.0 { 180.0 } else { 240.0 } }
+
+fn ss_card(room: f32, n: u64) -> f32 { std.f32.floor((room - ss_GAP * (n + 1).to_f32()) / n.to_f32()) }
+
+/// `.None` when there is nothing to show or no room to show it.
+fn ss_grid(w: f32, h: f32, tab: Tab, expanded: bool, tags: u64, first_row: u64) -> Option<ss_Grid> {
+    if !(tab is .Scalars) || tags == 0 || !(w > 0.0 && w < 100000.0) || !(h > 0.0 && h < 100000.0) { return .None }
+    let side = ss_side(w)
+    let room_w = std.f32.floor(w) - side
+    let room_h = std.f32.floor(h) - ss_TOP
+    let n = if expanded { 1 } else { tags }
+    let max_cols: u64 = 1
+    let max_rows: u64 = 1
+    while max_cols < ss_MAX_COLS && ss_card(room_w, max_cols + 1) >= ss_CARD_W { max_cols += 1 }
+    while max_rows < ss_MAX_ROWS && ss_card(room_h, max_rows + 1) >= ss_CARD_H { max_rows += 1 }
+    let cols = max_cols
+    let rows = max_rows
+    if n <= max_cols * max_rows {
+        // Everything fits: take the shape whose cards are largest at about 3:2.
+        let best: f32 = -1.0
+        for c in 1..=std.num.min(max_cols, n) {
+            let r = (n + c - 1) / c
+            if r > max_rows { continue }
+            let score = std.f32.min(ss_card(room_w, c), ss_card(room_h, r) * 1.5)
+            if score > best {
+                best = score
+                cols = c
+                rows = r
+            }
+        }
+    }
+    let card_w = ss_card(room_w, cols)
+    let card_h = ss_card(room_h, rows)
+    if card_w < ss_GUT_L + ss_GUT_R + 8.0 || card_h < ss_GUT_T + ss_GUT_B + 8.0 { return .None }
+    let last = (n + cols - 1) / cols - rows
+    let first = std.num.min(first_row, last)
+    let count = std.num.min(n - first * cols, cols * rows)
+    .Some(ss_Grid { cols, rows, first, last, count, x: side + ss_GAP, y: ss_TOP + ss_GAP, card_w, card_h })
+}
+
+/// Plot rectangles in points, relative to the window: at most 12, row by row, slots from 1.
+pub fn layout(w: f32, h: f32, tab: Tab, expanded: bool, tags: u64, first_row: u64) -> Vec<TileRect> {
+    let out: Vec<TileRect> = []
+    let .Some(g) = ss_grid(w, h, tab, expanded, tags, first_row) else { return out }
+    for i in 0..g.count {
+        out.push(TileRect {
+            x: g.x + (i % g.cols).to_f32() * (g.card_w + ss_GAP) + ss_GUT_L
+            y: g.y + (i / g.cols).to_f32() * (g.card_h + ss_GAP) + ss_GUT_T
+            w: g.card_w - ss_GUT_L - ss_GUT_R
+            h: g.card_h - ss_GUT_T - ss_GUT_B
+            slot: (i + 1).to_u32()
+        })
+    }
+    out
+}
+
+fn App.ss_expanded(a: App) -> bool { a.expanded is .Some(t) && t.ix.to_u64() < a.store.tags.len() }
+
+fn App.ss_grid_now(a: App) -> Option<ss_Grid> {
+    ss_grid(a.win_w, a.win_h, a.tab, a.ss_expanded(), a.store.tags.len(), a.first_row)
+}
+
+/// The x range that holds every shown point of every visible chart.
+fn App.ss_fit_x(a: App) -> Span {
+    let lo = std.f64.INFINITY
+    let hi = std.f64.NEG_INFINITY
+    for t in a.tile_tags {
+        if a.store.x_extent(t, a.xaxis) is .Some((l, r)) {
+            lo = std.f64.min(lo, l)
+            hi = std.f64.max(hi, r)
+        }
+    }
+    if !(lo <= hi) || !std.f64.is_finite(lo) || !std.f64.is_finite(hi) { return Span { lo: 0.0, hi: 1.0 } }
+    if lo < hi { return Span { lo, hi } }
+    let pad = std.f64.max(0.5, std.f64.abs(lo) * 0.000001)
+    Span { lo: lo - pad, hi: hi + pad }
+}
+
 /// Fills `tiles`, `tile_tags` and `tile_views`.
-pub fn App.relayout(mut _a: App) {}
-pub fn layout(_w: f32, _h: f32, _tab: Tab, _expanded: bool, _tags: u64, _first_row: u64) -> Vec<TileRect> { [] }
+pub fn App.relayout(mut a: App) {
+    let held: Option<(TileRect, tb_core.TagId)> = if a.drag is .Some(d) && d.tile.to_u64() < a.tiles.len() { .Some((a.tiles[d.tile.to_u64()], a.tile_tags[d.tile.to_u64()])) } else { .None }
+    a.tiles = layout(a.win_w, a.win_h, a.tab, a.ss_expanded(), a.store.tags.len(), a.first_row)
+    a.tile_tags.clear()
+    a.tile_views.clear()
+    if a.ss_grid_now() is .Some(g) {
+        if a.ss_expanded() {
+            if a.expanded is .Some(t) { a.tile_tags.push(t) }
+        } else {
+            a.first_row = g.first
+            for i in 0..g.count { a.tile_tags.push(tb_core.TagId { ix: (g.first * g.cols + i).to_u32() }) }
+        }
+    }
+    let x = if a.zoom_x is .Some(z) { z } else { a.ss_fit_x() }
+    for t in a.tile_tags {
+        let y = if a.zoom_y is .Some(z) && a.zoom_y_tag == t { z } else { Span { lo: 1.0, hi: 0.0 } }
+        a.tile_views.push(tb_core.Viewport { x0: x.lo, x1: x.hi, y0: y.lo, y1: y.hi, xaxis: a.xaxis, yscale: a.yscale })
+    }
+    if a.hover is .Some(p) && p.tile.to_u64() >= a.tiles.len() { a.hover = .None }
+    // A drag whose chart moved or changed under the pointer would zoom to the wrong place.
+    if a.drag is .Some(d) {
+        let i = d.tile.to_u64()
+        let same = i < a.tiles.len() && held is .Some((r, t)) && r == a.tiles[i] && t == a.tile_tags[i]
+        if !same { a.drag = .None }
+    }
+}
+
+/// True when the chart exists and the position is a number.
+fn App.ss_on_tile(a: App, tile: u32, x: f32, y: f32) -> bool {
+    tile.to_u64() < a.tiles.len() && tile.to_u64() < a.tile_views.len() && std.f32.is_finite(x) && std.f32.is_finite(y)
+}
+
+/// A range the axis can still resolve in `f64`.
+fn ss_usable(s: Span) -> bool {
+    let r = s.hi - s.lo
+    r > std.f64.max(std.f64.abs(s.lo), std.f64.abs(s.hi)) * 0.000000000001 && r > 0.000000000001 && r < 1000000000000000000000.0
+}
+
+/// `tile_views` is as old as the last `relayout`, and several messages can arrive before the next one.
+fn App.ss_x(a: App, tile: u32) -> Span {
+    if a.zoom_x is .Some(z) { return z }
+    let v = a.tile_views[tile.to_u64()]
+    Span { lo: v.x0, hi: v.x1 }
+}
+
+fn App.ss_set_x(mut a: App, s: Span) -> bool {
+    if !ss_usable(s) || a.zoom_x == .Some(s) { return false }
+    a.zoom_x = .Some(s)
+    true
+}
+
+fn App.ss_to_axis(a: App, y: f64) -> f64 { if a.yscale is .Log10 { std.f64.log10(y) } else { y } }
+fn App.ss_from_axis(a: App, y: f64) -> f64 { if a.yscale is .Log10 { std.f64.pow(10.0, y) } else { y } }
+
+/// The y range of a chart in axis units, or `.None` before its first fit.
+fn App.ss_y(a: App, tile: u32) -> Option<Span> {
+    let i = tile.to_u64()
+    let v = a.tile_views[i]
+    let raw = if a.zoom_y is .Some(z) && a.zoom_y_tag == a.tile_tags[i] { z } else { Span { lo: v.y0, hi: v.y1 } }
+    let s = Span { lo: a.ss_to_axis(raw.lo), hi: a.ss_to_axis(raw.hi) }
+    if ss_usable(s) { .Some(s) } else { .None }
+}
+
+fn App.ss_set_y(mut a: App, tile: u32, axis: Span) -> bool {
+    let s = Span { lo: a.ss_from_axis(axis.lo), hi: a.ss_from_axis(axis.hi) }
+    if !ss_usable(axis) || !ss_usable(s) { return false }
+    a.zoom_y = .Some(s)
+    a.zoom_y_tag = a.tile_tags[tile.to_u64()]
+    true
+}
+
+/// Scales the shared x range around the value under the pointer.
+fn App.ss_zoom_at(mut a: App, tile: u32, x: f32, y: f32, dy: f32) -> bool {
+    if !a.ss_on_tile(tile, x, y) || !std.f32.is_finite(dy) || dy == 0.0 { return false }
+    let s = a.ss_x(tile)
+    let f = std.f64.clamp(x.to_f64() / a.tiles[tile.to_u64()].w.to_f64(), 0.0, 1.0)
+    let r = s.hi - s.lo
+    let at = s.lo + f * r
+    let next = r * std.f64.exp(std.f64.clamp(dy.to_f64(), -400.0, 400.0) * ss_WHEEL)
+    a.ss_set_x(Span { lo: at - f * next, hi: at + (1.0 - f) * next })
+}
+
+/// Moves the shared x range with the pointer, and y too when this chart has its own y range.
+fn App.ss_pan(mut a: App, d: Drag, x: f32, y: f32) -> bool {
+    let r = a.tiles[d.tile.to_u64()]
+    let s = a.ss_x(d.tile)
+    let mx = (x - d.x1).to_f64() / r.w.to_f64() * (s.hi - s.lo)
+    let my = (y - d.y1).to_f64() / r.h.to_f64()
+    let moved = mx != 0.0 && a.ss_set_x(Span { lo: s.lo - mx, hi: s.hi - mx })
+    if my != 0.0 && a.zoom_y is .Some(_) && a.zoom_y_tag == a.tile_tags[d.tile.to_u64()] {
+        if a.ss_y(d.tile) is .Some(v) {
+            let k = my * (v.hi - v.lo)
+            if a.ss_set_y(d.tile, Span { lo: v.lo + k, hi: v.hi + k }) { moved = true }
+        }
+    }
+    moved
+}
+
+fn App.ss_box(mut a: App, d: Drag) -> bool {
+    let r = a.tiles[d.tile.to_u64()]
+    let xa = std.f32.clamp(std.f32.min(d.x0, d.x1), 0.0, r.w)
+    let xb = std.f32.clamp(std.f32.max(d.x0, d.x1), 0.0, r.w)
+    let ya = std.f32.clamp(std.f32.min(d.y0, d.y1), 0.0, r.h)
+    let yb = std.f32.clamp(std.f32.max(d.y0, d.y1), 0.0, r.h)
+    let changed = false
+    if yb - ya >= ss_DRAG_Y {
+        if a.ss_y(d.tile) is .Some(v) {
+            let k = (v.hi - v.lo) / r.h.to_f64()
+            changed = a.ss_set_y(d.tile, Span { lo: v.hi - yb.to_f64() * k, hi: v.hi - ya.to_f64() * k })
+        }
+    }
+    if xb - xa >= ss_DRAG_X {
+        let s = a.ss_x(d.tile)
+        let k = (s.hi - s.lo) / r.w.to_f64()
+        if a.ss_set_x(Span { lo: s.lo + xa.to_f64() * k, hi: s.lo + xb.to_f64() * k }) { changed = true }
+    }
+    changed
+}
+
+fn App.ss_drag_to(mut a: App, tile: u32, x: f32, y: f32) -> bool {
+    let .Some(d) = a.drag else { return false }
+    if d.tile != tile || !a.ss_on_tile(tile, x, y) { return false }
+    let moved = d.pan && a.ss_pan(d, x, y)
+    a.drag = .Some(Drag { x1: x, y1: y, ..d })
+    moved
+}
+
+fn App.ss_filter(mut a: App, move text: str) -> bool {
+    let before: Vec<bool> = []
+    for i in 0..a.store.runs.len() { before.push(a.store.runs[i].matched) }
+    a.filter_ok = a.store.filter(text)
+    a.filter = move text
+    for i in 0..before.len() { if a.store.runs[i].matched != before[i] { return true } }
+    false
+}
+
+/// Shows exactly the runs `keep` accepts.
+fn App.ss_show(mut a: App, keep: |u64| -> bool) -> bool {
+    let changed = false
+    for i in 0..a.store.runs.len() {
+        let on = keep(i)
+        if a.store.runs[i].visible != on {
+            a.store.runs[i].visible = on
+            changed = true
+        }
+    }
+    changed
+}
+
+/// Pointer state names a chart by position, so it dies when the charts change places.
+fn App.ss_drop_pointer(mut a: App) {
+    a.hover = .None
+    a.drag = .None
+}
+
+/// True: chart pixels are out of date.
+pub fn App.apply(mut a: App, move m: Msg) -> bool {
+    match move m {
+        .Filter { text } => a.ss_filter(move text)
+        .FilterFocus => false
+        .ToggleRun { run } => {
+            let i = run.ix.to_u64()
+            if i >= a.store.runs.len() { return false }
+            a.store.runs[i].visible = !a.store.runs[i].visible
+            true
+        }
+        .SoloRun { run } => {
+            let i = run.ix.to_u64()
+            if i >= a.store.runs.len() { return false }
+            // A second solo of the same run brings the others back.
+            a.ss_show(|k| k == i) || a.ss_show(|_| true)
+        }
+        .AllRuns { on } => a.ss_show(|_| on)
+        .Smooth { w } => {
+            if std.f32.is_nan(w) { return false }
+            let next = std.f32.clamp(w, 0.0, 0.999)
+            if next == a.smooth { return false }
+            a.smooth = next
+            true
+        }
+        .SetX { axis } => {
+            if axis == a.xaxis { return false }
+            a.xaxis = axis
+            a.zoom_x = .None
+            a.drag = .None
+            true
+        }
+        .SetY { scale } => {
+            if scale == a.yscale { return false }
+            a.yscale = scale
+            a.drag = .None
+            if scale is .Log10 && a.zoom_y is .Some(z) && z.lo <= 0.0 { a.zoom_y = .None }
+            true
+        }
+        .SetTab { tab } => {
+            if tab == a.tab { return false }
+            a.tab = tab
+            a.ss_drop_pointer()
+            true
+        }
+        .Expand { tag } => {
+            if tag == a.expanded { return false }
+            if tag is .Some(t) && t.ix.to_u64() >= a.store.tags.len() { return false }
+            a.expanded = tag
+            a.ss_drop_pointer()
+            true
+        }
+        .ScrollTiles { rows } => {
+            if a.ss_expanded() { return false }
+            let .Some(g) = a.ss_grid_now() else { return false }
+            let step = std.num.clamp(rows, -1000000, 1000000)
+            let next = std.num.clamp(g.first.to_i64() + step, 0, g.last.to_i64()).to_u64()
+            if next == g.first { return false }
+            a.first_row = next
+            a.ss_drop_pointer()
+            true
+        }
+        .Hover { tile, x, y } => {
+            if a.ss_on_tile(tile, x, y) { a.hover = .Some(Hover { tile, x, y }) }
+            false
+        }
+        .HoverEnd => {
+            a.hover = .None
+            false
+        }
+        .DragStart { tile, x, y, pan } => {
+            if a.ss_on_tile(tile, x, y) { a.drag = .Some(Drag { tile, x0: x, y0: y, x1: x, y1: y, pan }) }
+            false
+        }
+        .DragMove { tile, x, y } => a.ss_drag_to(tile, x, y)
+        .DragEnd { tile, x, y } => {
+            let moved = a.ss_drag_to(tile, x, y)
+            let .Some(d) = a.drag else { return false }
+            a.drag = .None
+            if d.pan || d.tile != tile { moved } else { a.ss_box(d) }
+        }
+        .DragCancel => {
+            a.drag = .None
+            false
+        }
+        .ZoomAt { tile, x, y, dy } => a.ss_zoom_at(tile, x, y, dy)
+        .ResetZoom => {
+            let was = a.zoom_x is .Some(_) || a.zoom_y is .Some(_)
+            a.zoom_x = .None
+            a.zoom_y = .None
+            a.drag = .None
+            was
+        }
+        .Quit => {
+            a.quit = true
+            false
+        }
+    }
+}

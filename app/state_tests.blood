@@ -1,0 +1,489 @@
+namespace tensorblood
+
+fn ss_near(p: f64, q: f64) -> bool { std.f64.abs(p - q) <= 0.000000001 * std.f64.max(1.0, std.f64.max(std.f64.abs(p), std.f64.abs(q))) }
+
+/// `tags` charts laid out in a 1440x900 window, showing x 0..1000 and y -1..3.
+fn ss_app(tags: u64, runs: u64) -> App {
+    let a = App {}
+    for i in 0..tags { a.store.tags.push(std.bytes.of_str("loss/${i}")) }
+    for i in 0..runs { a.store.runs.push(tb_core.Run { name: "run${i}" }) }
+    a.relayout()
+    ss_fitted(mut a)
+    a
+}
+
+/// Plays the part of `chart.blood`: gives every chart a data window.
+fn ss_fitted(mut a: App) {
+    for i in 0..a.tile_views.len() {
+        if a.zoom_x is .None {
+            a.tile_views[i].x0 = 0.0
+            a.tile_views[i].x1 = 1000.0
+        }
+        if a.tile_views[i].y0 > a.tile_views[i].y1 {
+            a.tile_views[i].y0 = if a.yscale is .Log10 { 0.01 } else { -1.0 }
+            a.tile_views[i].y1 = if a.yscale is .Log10 { 100.0 } else { 3.0 }
+        }
+    }
+}
+
+fn ss_whole(p: f32) -> bool { p * 2.0 == std.f32.floor(p * 2.0) }
+
+fn ss_check_layout(w: f32, h: f32, tags: u64, expanded: bool, row: u64) -> bool {
+    let ts = layout(w, h, .Scalars, expanded, tags, row)
+    if ts.len() == 0 || ts.len() > 12 || (expanded && ts.len() != 1) { return false }
+    for i in 0..ts.len() {
+        let p = ts[i]
+        if p.slot.to_u64() != i + 1 || !(p.w >= 40.0 && p.h >= 40.0) { return false }
+        if p.x < 0.0 || p.y < 0.0 || p.x + p.w > w || p.y + p.h > h { return false }
+        if !ss_whole(p.x) || !ss_whole(p.y) || !ss_whole(p.w) || !ss_whole(p.h) { return false }
+        for k in 0..i {
+            let q = ts[k]
+            if p.x < q.x + q.w && q.x < p.x + p.w && p.y < q.y + q.h && q.y < p.y + p.h { return false }
+        }
+    }
+    true
+}
+
+test "ss_layout stays inside the window, never overlaps, and lands on whole device pixels" {
+    let hs: [f32; 9] = [400.0, 433.5, 480.0, 600.0, 767.25, 900.0, 1080.0, 1440.0, 2160.0]
+    let w: f32 = 640.0
+    while w <= 3840.0 {
+        for h in hs {
+            for tags in [1u64, 2u64, 3u64, 4u64, 5u64, 7u64, 12u64, 13u64, 50u64] {
+                for row in [0u64, 1u64, 1000000u64] {
+                    assert ss_check_layout(w, h, tags, false, row)
+                    assert ss_check_layout(w, h, tags, true, row)
+                }
+            }
+        }
+        w += 106.65
+    }
+    for tags in 1..60u64 { assert ss_check_layout(3840.0, 2160.0, tags, false, 0) && ss_check_layout(640.0, 400.0, tags, false, 0) }
+}
+
+test "ss_layout shows every chart up to twelve in the default window" {
+    for tags in 1..=12u64 { assert layout(1440.0, 900.0, .Scalars, false, tags, 0).len() == tags }
+    assert layout(1440.0, 900.0, .Scalars, false, 13, 0).len() == 12
+    assert layout(1440.0, 900.0, .Scalars, false, 13, 1).len() == 9
+}
+
+test "ss_layout is empty without charts or without room" {
+    assert layout(1440.0, 900.0, .HParams, false, 5, 0).is_empty()
+    assert layout(1440.0, 900.0, .Scalars, false, 0, 0).is_empty()
+    assert layout(100.0, 40.0, .Scalars, false, 5, 0).is_empty()
+    assert layout(0.0, 0.0, .Scalars, false, 5, 0).is_empty()
+    assert layout(std.f32.NAN, 900.0, .Scalars, false, 5, 0).is_empty()
+    assert layout(1440.0, std.f32.INFINITY, .Scalars, false, 5, 0).is_empty()
+}
+
+test "ss_scrolling reaches every tag and stops at both ends" {
+    let a = ss_app(50, 0)
+    let seen: Vec<bool> = Vec.filled(50, false)
+    let moved: u64 = 0
+    while true {
+        assert a.tiles.len() == a.tile_tags.len() && a.tiles.len() == a.tile_views.len() && a.tiles.len() <= 12
+        for t in a.tile_tags { seen[t.ix.to_u64()] = true }
+        if !a.apply(.ScrollTiles { rows: 1 }) { break }
+        a.relayout()
+        moved += 1
+    }
+    for s in seen { assert s }
+    assert moved == 10
+    assert a.tile_tags[a.tile_tags.len() - 1].ix == 49u32
+    assert !a.apply(.ScrollTiles { rows: std.i64.MAX })
+    assert a.apply(.ScrollTiles { rows: std.i64.MIN }) && a.first_row == 0
+    assert !a.apply(.ScrollTiles { rows: -1 })
+    // A larger window needs fewer rows, so a stale first row is pulled back.
+    a.first_row = 999
+    a.relayout()
+    assert a.first_row == 10
+    let few = ss_app(4, 0)
+    assert !few.apply(.ScrollTiles { rows: 1 })
+}
+
+test "ss_zoom keeps the x value under the pointer" {
+    for span in [Span { lo: 0.0, hi: 1000.0 }, Span { lo: -5.0, hi: 0.25 }, Span { lo: 1798558194.0, hi: 1798561794.0 }] {
+        for dy in [-240.0f32, -3.0f32, 1.0f32, 90.0f32, 100000.0f32] {
+            for part in [0.0f32, 0.1f32, 0.5f32, 0.93f32, 1.0f32] {
+                let a = ss_app(3, 0)
+                a.zoom_x = .Some(span)
+                a.relayout()
+                let w = a.tiles[1].w
+                // Three events before the next relayout, as a fast wheel sends them.
+                for _ in 0..3 {
+                    let was = a.ss_x(1u32)
+                    let at = was.lo + (part * w).to_f64() / w.to_f64() * (was.hi - was.lo)
+                    assert a.apply(.ZoomAt { tile: 1u32, x: part * w, y: 5.0, dy })
+                    let now = a.ss_x(1u32)
+                    let after = now.lo + (part * w).to_f64() / w.to_f64() * (now.hi - now.lo)
+                    assert ss_near(at, after)
+                    assert (now.hi - now.lo < was.hi - was.lo) == (dy < 0.0)
+                }
+                a.relayout()
+                for v in a.tile_views { assert a.zoom_x == .Some(Span { lo: v.x0, hi: v.x1 }) }
+            }
+        }
+    }
+}
+
+test "ss_zoom stops before the axis runs out of digits" {
+    let a = ss_app(1, 0)
+    a.zoom_x = .Some(Span { lo: 1798558194.0, hi: 1798561794.0 })
+    for _ in 0..1000 { let _ = a.apply(.ZoomAt { tile: 0u32, x: 100.0, y: 0.0, dy: -400.0 }) }
+    assert a.zoom_x is .Some(z) && z.hi > z.lo
+    assert !a.apply(.ZoomAt { tile: 0u32, x: 100.0, y: 0.0, dy: -400.0 })
+    for _ in 0..1000 { let _ = a.apply(.ZoomAt { tile: 0u32, x: 100.0, y: 0.0, dy: 400.0 }) }
+    assert a.zoom_x is .Some(z) && std.f64.is_finite(z.lo) && std.f64.is_finite(z.hi)
+}
+
+test "ss_a box zooms the shared x range and one chart's y range" {
+    // The same box drawn from either corner.
+    for flip in [false, true] {
+        let a = ss_app(3, 0)
+        let r = a.tiles[2]
+        let (x0, y0, x1, y1) = if flip { (r.w * 0.75, r.h * 0.5, r.w * 0.25, r.h * 0.25) } else { (r.w * 0.25, r.h * 0.25, r.w * 0.75, r.h * 0.5) }
+        assert !a.apply(.DragStart { tile: 2u32, x: x0, y: y0, pan: false })
+        assert !a.apply(.DragMove { tile: 2u32, x: x0 + 1.0, y: y0 })
+        assert a.zoom_x is .None && a.zoom_y is .None
+        assert a.apply(.DragEnd { tile: 2u32, x: x1, y: y1 })
+        assert a.drag is .None
+        assert a.zoom_x is .Some(x) && ss_near(x.lo, 250.0) && ss_near(x.hi, 750.0)
+        assert a.zoom_y is .Some(y) && ss_near(y.lo, 1.0) && ss_near(y.hi, 2.0)
+        assert a.zoom_y_tag == a.tile_tags[2]
+        a.relayout()
+        for i in 0..3u64 {
+            assert ss_near(a.tile_views[i].x0, 250.0) && ss_near(a.tile_views[i].x1, 750.0)
+            assert (a.tile_views[i].y0 < a.tile_views[i].y1) == (i == 2)
+        }
+    }
+}
+
+test "ss_a box on a log axis is measured in decades" {
+    let a = ss_app(1, 0)
+    assert a.apply(.SetY { scale: .Log10 })
+    a.relayout()
+    ss_fitted(mut a)
+    let r = a.tiles[0]
+    let _ = a.apply(.DragStart { tile: 0u32, x: 0.0, y: r.h * 0.25, pan: false })
+    assert a.apply(.DragEnd { tile: 0u32, x: r.w, y: r.h * 0.5 })
+    assert a.zoom_y is .Some(y) && ss_near(y.lo, 1.0) && ss_near(y.hi, 10.0)
+}
+
+test "ss_a flat drag zooms x only and a shaky click zooms nothing" {
+    let a = ss_app(2, 0)
+    let _ = a.apply(.DragStart { tile: 0u32, x: 10.0, y: 10.0, pan: false })
+    assert !a.apply(.DragEnd { tile: 0u32, x: 12.0, y: 13.0 })
+    assert a.zoom_x is .None && a.zoom_y is .None
+    let _ = a.apply(.DragStart { tile: 0u32, x: 10.0, y: 10.0, pan: false })
+    assert a.apply(.DragEnd { tile: 0u32, x: 100.0, y: 13.0 })
+    assert a.zoom_x is .Some(_) && a.zoom_y is .None
+    // Releasing outside the plot stops at its edge.
+    let b = ss_app(2, 0)
+    let _ = b.apply(.DragStart { tile: 0u32, x: b.tiles[0].w * 0.5, y: 10.0, pan: false })
+    assert b.apply(.DragEnd { tile: 0u32, x: 9999.0, y: 10.0 })
+    assert b.zoom_x is .Some(x) && ss_near(x.lo, 500.0) && ss_near(x.hi, 1000.0)
+}
+
+test "ss_DragCancel changes nothing" {
+    for pan in [false, true] {
+        let a = ss_app(2, 0)
+        a.zoom_x = .Some(Span { lo: 100.0, hi: 200.0 })
+        a.zoom_y = .Some(Span { lo: 0.0, hi: 1.0 })
+        a.relayout()
+        let _ = a.apply(.DragStart { tile: 0u32, x: 10.0, y: 10.0, pan })
+        let _ = a.apply(.DragMove { tile: 0u32, x: 90.0, y: 60.0 })
+        let x = a.zoom_x
+        let y = a.zoom_y
+        assert !a.apply(.DragCancel)
+        assert a.drag is .None && a.zoom_x == x && a.zoom_y == y
+        assert pan || (x == .Some(Span { lo: 100.0, hi: 200.0 }) && y == .Some(Span { lo: 0.0, hi: 1.0 }))
+        // The rest of a cancelled drag is ignored.
+        assert !a.apply(.DragMove { tile: 0u32, x: 150.0, y: 90.0 }) && !a.apply(.DragEnd { tile: 0u32, x: 150.0, y: 90.0 })
+        assert a.zoom_x == x && a.zoom_y == y && a.drag is .None
+        assert !a.apply(.DragCancel)
+    }
+}
+
+test "ss_pan keeps the grabbed point under the pointer" {
+    let a = ss_app(2, 0)
+    let r = a.tiles[0]
+    a.zoom_y = .Some(Span { lo: 0.0, hi: 1.0 })
+    a.relayout()
+    ss_fitted(mut a)
+    assert !a.apply(.DragStart { tile: 0u32, x: 0.0, y: 0.0, pan: true })
+    assert a.apply(.DragMove { tile: 0u32, x: r.w * 0.125, y: 0.0 })
+    assert a.apply(.DragMove { tile: 0u32, x: r.w * 0.25, y: r.h * 0.5 })
+    assert !a.apply(.DragMove { tile: 0u32, x: r.w * 0.25, y: r.h * 0.5 })
+    assert !a.apply(.DragEnd { tile: 0u32, x: r.w * 0.25, y: r.h * 0.5 })
+    assert a.drag is .None
+    assert a.zoom_x is .Some(x) && ss_near(x.lo, -250.0) && ss_near(x.hi, 750.0)
+    assert a.zoom_y is .Some(y) && ss_near(y.lo, 0.5) && ss_near(y.hi, 1.5)
+    // A chart that fits its own y keeps fitting it.
+    let b = ss_app(2, 0)
+    let _ = b.apply(.DragStart { tile: 1u32, x: 0.0, y: 0.0, pan: true })
+    assert b.apply(.DragEnd { tile: 1u32, x: 20.0, y: 50.0 })
+    assert b.zoom_y is .None && b.zoom_x is .Some(_)
+}
+
+test "ss_Hover returns false and only moves the pointer" {
+    let a = ss_app(3, 1)
+    let tiles = a.tiles.clone()
+    for i in 0..3u32 {
+        assert !a.apply(.Hover { tile: i, x: 7.5, y: 9.0 })
+        assert a.hover == .Some(Hover { tile: i, x: 7.5, y: 9.0 })
+    }
+    assert a.zoom_x is .None && a.zoom_y is .None && a.drag is .None && a.tiles == tiles && a.store.runs[0].visible
+    assert !a.apply(.HoverEnd) && a.hover is .None
+}
+
+test "ss_messages about charts that do not exist are ignored" {
+    let a = ss_app(2, 2)
+    let nan = std.f32.NAN
+    assert !a.apply(.Hover { tile: 2u32, x: 1.0, y: 1.0 }) && !a.apply(.Hover { tile: 0u32, x: nan, y: 1.0 }) && a.hover is .None
+    assert !a.apply(.DragStart { tile: 9u32, x: 1.0, y: 1.0, pan: true }) && !a.apply(.DragStart { tile: 0u32, x: 1.0, y: nan, pan: false }) && a.drag is .None
+    assert !a.apply(.ZoomAt { tile: 7u32, x: 1.0, y: 1.0, dy: 5.0 }) && !a.apply(.ZoomAt { tile: 0u32, x: 1.0, y: 1.0, dy: nan }) && !a.apply(.ZoomAt { tile: 0u32, x: 1.0, y: 1.0, dy: 0.0 })
+    assert !a.apply(.ToggleRun { run: tb_core.RunId { ix: 2u32 } }) && !a.apply(.SoloRun { run: tb_core.RunId { ix: 2u32 } })
+    assert !a.apply(.Expand { tag: .Some(tb_core.TagId { ix: 2u32 }) }) && a.expanded is .None
+    assert !a.apply(.Smooth { w: nan }) && a.smooth == 0.6
+    assert !a.apply(.DragMove { tile: 0u32, x: 1.0, y: 1.0 }) && !a.apply(.DragEnd { tile: 0u32, x: 1.0, y: 1.0 })
+}
+
+test "ss_only messages that change pixels return true" {
+    let a = ss_app(20, 3)
+    let r0 = tb_core.RunId { ix: 0u32 }
+    let t0 = tb_core.TagId { ix: 0u32 }
+    // The second identical message changes nothing, so it returns false.
+    assert a.apply(.Smooth { w: 0.9 }) && !a.apply(.Smooth { w: 0.9 })
+    assert a.apply(.Smooth { w: 7.0 }) && a.smooth == 0.999 && !a.apply(.Smooth { w: 1.0 })
+    assert a.apply(.Smooth { w: -1.0 }) && a.smooth == 0.0
+    assert a.apply(.SetX { axis: .Wall }) && !a.apply(.SetX { axis: .Wall })
+    assert a.apply(.SetY { scale: .Log10 }) && !a.apply(.SetY { scale: .Log10 })
+    assert a.apply(.Expand { tag: .Some(t0) }) && !a.apply(.Expand { tag: .Some(t0) })
+    assert !a.apply(.ScrollTiles { rows: 1 })
+    assert a.apply(.Expand { tag: .None }) && !a.apply(.Expand { tag: .None })
+    assert a.apply(.ScrollTiles { rows: 1 }) && !a.apply(.ScrollTiles { rows: 0 })
+    assert a.apply(.ToggleRun { run: r0 }) && !a.store.runs[0].visible
+    assert a.apply(.ToggleRun { run: r0 }) && a.store.runs[0].visible
+    assert !a.apply(.AllRuns { on: true }) && a.apply(.AllRuns { on: false }) && !a.apply(.AllRuns { on: false }) && a.apply(.AllRuns { on: true })
+    assert a.apply(.SoloRun { run: r0 }) && a.store.runs[0].visible && !a.store.runs[1].visible && !a.store.runs[2].visible
+    assert a.apply(.SoloRun { run: r0 }) && a.store.runs[1].visible && a.store.runs[2].visible
+    assert !a.apply(.ResetZoom)
+    assert a.apply(.ZoomAt { tile: 0u32, x: 9.0, y: 9.0, dy: -10.0 }) && a.apply(.ResetZoom) && a.zoom_x is .None && !a.apply(.ResetZoom)
+    assert a.apply(.SetTab { tab: .HParams }) && !a.apply(.SetTab { tab: .HParams })
+    a.relayout()
+    assert a.tiles.is_empty() && a.tile_tags.is_empty() && a.tile_views.is_empty() && !a.apply(.ScrollTiles { rows: 1 })
+    assert !a.apply(.FilterFocus) && !a.apply(.HoverEnd) && !a.apply(.DragCancel) && !a.quit
+    assert !a.apply(.Quit) && a.quit
+}
+
+test "ss_a filter that matches the same runs changes no pixels" {
+    let a = ss_app(1, 0)
+    assert !a.apply(.Filter { text: "loss" }) && a.filter == "loss"
+}
+
+test "ss_changing an axis drops the zoom that belonged to it" {
+    let a = ss_app(2, 0)
+    a.zoom_x = .Some(Span { lo: 1.0, hi: 2.0 })
+    a.zoom_y = .Some(Span { lo: 1.0, hi: 2.0 })
+    assert a.apply(.SetY { scale: .Log10 }) && a.zoom_y is .Some(_) && a.zoom_x is .Some(_)
+    assert a.apply(.SetX { axis: .Relative }) && a.zoom_x is .None && a.zoom_y is .Some(_)
+    assert a.apply(.SetY { scale: .Linear })
+    a.zoom_y = .Some(Span { lo: 0.0, hi: 2.0 })
+    assert a.apply(.SetY { scale: .Log10 }) && a.zoom_y is .None
+}
+
+test "ss_relayout drops a drag whose chart moved and keeps one whose chart did not" {
+    let a = ss_app(3, 0)
+    let _ = a.apply(.DragStart { tile: 1u32, x: 5.0, y: 5.0, pan: false })
+    a.relayout()
+    assert a.drag is .Some(_)
+    a.win_w = 1000.0
+    a.relayout()
+    assert a.drag is .None
+    let _ = a.apply(.Hover { tile: 2u32, x: 5.0, y: 5.0 })
+    a.expanded = .Some(tb_core.TagId { ix: 1u32 })
+    a.relayout()
+    assert a.hover is .None && a.tiles.len() == 1 && a.tile_tags[0].ix == 1u32
+}
+
+// The view, through the real layout and input engine.
+
+fn ss_on(mut a: App, move m: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    if m is .FilterFocus { c.focus(filter_field_id()) }
+    let _ = a.apply(move m)
+    c
+}
+fn ss_plot_id(cols: u64, t: u64) -> ui.Id { ui.key("root").child("page").child("body").child("grid").index(t / cols).index(t).child("mid").child("plot") }
+/// A missing node reads as a rectangle no assertion accepts.
+fn ss_rect(s: ui.Scene<Msg>, id: ui.Id) -> ui.Rect { s.rect_of(id) ?? ui.Rect.new(-1.0, -1.0, -1.0, -1.0) }
+fn ss_step(a: App, mut s: ui.Scene<Msg>) {
+    let sh = ui.FakeShell {}
+    s.invalidate()
+    let _ = s.step_with(a, mut sh, ui.OutlineText {}, draw)
+}
+fn ss_send(mut a: App, mut s: ui.Scene<Msg>, e: ui.Input) {
+    s.input_with(mut a, e, draw, ss_on)
+    a.relayout()
+    ss_fitted(mut a)
+    ss_step(a, mut s)
+}
+
+test "ss_view puts every plot exactly where layout says" {
+    for (w, h) in [(640.0f32, 400.0f32), (1000.0f32, 600.0f32), (1440.0f32, 900.0f32), (3840.0f32, 2160.0f32)] {
+        for tags in [1u64, 4u64, 7u64, 30u64] {
+            let a = ss_app(tags, 40)
+            a.win_w = w
+            a.win_h = h
+            a.uploaded = 2u32
+            a.relayout()
+            ss_fitted(mut a)
+            let s = ui.Scene.open<Msg>(1024, w, h)
+            ss_step(a, mut s)
+            assert a.ss_grid_now() is .Some(_)
+            let cols = if a.ss_grid_now() is .Some(g) { g.cols } else { 1 }
+            for t in 0..a.tiles.len() {
+                let r = ss_rect(s, ss_plot_id(cols, t))
+                assert r.x == a.tiles[t].x && r.y == a.tiles[t].y && r.w == a.tiles[t].w && r.h == a.tiles[t].h
+            }
+            let reset = ss_rect(s, ui.key("root").child("page").child("top").child("controls").child("reset"))
+            assert reset.x + reset.w <= w && reset.w > 0.0
+        }
+    }
+}
+
+test "ss_view turns pointer input into chart messages" {
+    let a = ss_app(4, 3)
+    let s = ui.Scene.open<Msg>(1024, a.win_w, a.win_h)
+    ss_step(a, mut s)
+    let r = a.tiles[1]
+    ss_send(mut a, mut s, .Move { x: r.x + 30.0, y: r.y + 40.0 })
+    assert a.hover == .Some(Hover { tile: 1u32, x: 30.0, y: 40.0 })
+    ss_send(mut a, mut s, .Wheel { x: r.x + 30.0, y: r.y + 40.0, dy: -20.0 })
+    assert a.zoom_x is .Some(z) && z.hi - z.lo < 1000.0
+    let _ = a.apply(.ResetZoom)
+    a.relayout()
+    ss_fitted(mut a)
+    ss_step(a, mut s)
+    ss_send(mut a, mut s, .Down { x: r.x + 10.0, y: r.y + 10.0 })
+    assert a.drag is .Some(d) && d.tile == 1u32 && d.x0 == 10.0 && !d.pan
+    ss_send(mut a, mut s, .Move { x: r.x + 90.0, y: r.y + 70.0 })
+    assert a.drag is .Some(d) && d.x1 == 90.0 && d.y1 == 70.0
+    ss_send(mut a, mut s, .Up { x: r.x + 110.0, y: r.y + 80.0 })
+    assert a.drag is .None && a.zoom_x is .Some(_) && a.zoom_y is .Some(_) && a.zoom_y_tag.ix == 1u32
+    // Pressing Cancel mid-drag leaves the zoom alone.
+    let zoom = a.zoom_x
+    ss_send(mut a, mut s, .Down { x: r.x + 10.0, y: r.y + 60.0 })
+    ss_send(mut a, mut s, .Move { x: r.x + 90.0, y: r.y + 70.0 })
+    ss_send(mut a, mut s, .Cancel)
+    assert a.drag is .None && a.zoom_x == zoom
+}
+
+test "ss_view controls and shortcuts reach the state" {
+    let a = ss_app(30, 3)
+    let s = ui.Scene.open<Msg>(1024, a.win_w, a.win_h)
+    ss_step(a, mut s)
+    let controls = ui.key("root").child("page").child("top").child("controls")
+    let side = ui.key("root").child("page").child("body").child("side")
+    ss_send(mut a, mut s, .Activate { id: controls.child("y_log") })
+    assert a.yscale is .Log10
+    ss_send(mut a, mut s, .Activate { id: controls.child("x_wall") })
+    assert a.xaxis is .Wall
+    ss_send(mut a, mut s, .Activate { id: side.child("runs").index(1).child("solo") })
+    assert !a.store.runs[0].visible && a.store.runs[1].visible
+    let row = ss_rect(s, side.child("runs").index(0))
+    ss_send(mut a, mut s, .Down { x: row.x + 30.0, y: row.y + 8.0 })
+    ss_send(mut a, mut s, .Up { x: row.x + 30.0, y: row.y + 8.0 })
+    assert a.store.runs[0].visible
+    let track = ss_rect(s, controls.child("smooth"))
+    ss_send(mut a, mut s, .Down { x: track.x + track.w * 0.5, y: track.y + 5.0 })
+    ss_send(mut a, mut s, .Up { x: track.x + track.w * 0.5, y: track.y + 5.0 })
+    assert a.smooth > 0.49 && a.smooth < 0.51
+    ss_send(mut a, mut s, .Key { key: .PageDown })
+    assert a.first_row == 1
+    ss_send(mut a, mut s, .Key { key: .Char { ch: 0x2Fu32 } })
+    assert s.focused() == filter_field_id()
+    ss_send(mut a, mut s, .Commit { text: "a/b" })
+    assert a.filter == "a/b"
+    ss_send(mut a, mut s, .Activate { id: controls.child("hparams") })
+    assert a.tab is .HParams && a.tiles.is_empty()
+}
+
+test "ss_view survives hostile tags and an empty store" {
+    let a = ss_app(0, 0)
+    let s = ui.Scene.open<Msg>(1024, a.win_w, a.win_h)
+    ss_step(a, mut s)
+    a.store.tags.push([0xFFu8, 0xFEu8, 0x0Au8, 0x00u8, 0xE2u8, 0x82u8])
+    a.store.tags.push(Vec.filled(100000, 0xC3u8))
+    a.relayout()
+    ss_step(a, mut s)
+    assert a.tiles.len() == 2
+    a.win_w = 200.0
+    a.win_h = 80.0
+    a.relayout()
+    ss_step(a, mut s)
+    assert a.tiles.is_empty()
+}
+
+test "ss_names are cut in the middle to one clean line" {
+    assert vw_fit("short", 5) == "short" && vw_fit("abcdefghij", 5) == "ab\u{2026}ij" && vw_fit("abc", 0) == "" && vw_fit("abc", 1) == "\u{2026}"
+    assert vw_fit("a\nb\tc", 9) == "a b c"
+    assert vw_fit("\u{00e9}\u{00e8}\u{00ea}\u{00eb}", 3) == "\u{00e9}\u{2026}\u{00eb}"
+}
+
+test "ss_numbers and times read well" {
+    assert vw_num(0.0) == "0" && vw_num(0.25) == "0.25" && vw_num(-12.5) == "-12.5" && vw_num(100000.0) == "100000"
+    assert vw_num(12345678.0) == "1.2346e+07" && vw_num(0.00012) == "1.2e-04" && vw_num(std.f64.NAN) == "NaN"
+    assert vw_tick(0.30000000000000004, 0.1) == "0.3" && vw_tick(2000000.0, 500000.0) == "2e+06" && vw_tick(2500000.0, 500000.0) == "2.5e+06"
+    assert vw_tick(1000.0, 100.0) == "1000" && vw_tick(0.0000000001, 1.0) == "0"
+    assert vw_time(0.0, 0.0) == "1970-01-01 00:00:00"
+    assert vw_time(951782400.0, 0.0) == "2000-02-29 00:00:00"
+    assert vw_time(1798558194.0, 0.0) == "2026-12-29 15:29:54"
+    assert vw_time(1798558194.0, 3600.0) == "15:29:54" && vw_time(1798558194.0, 1000000.0) == "12-29 15:29"
+    assert vw_count(950) == "950" && vw_count(20000000) == "20.0M"
+}
+
+test "ss_tooltip smoothing equals the full average" {
+    let vals: Vec<f32> = []
+    let s: u64 = 9
+    for i in 0..30000u64 {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        vals.push(if i % 97 == 5 { std.f32.NAN } else { ((s >> 40).to_f64() / 16777216.0 + 2.0).to_f32() })
+    }
+    for w in [0.0f64, 0.6f64, 0.99f64, 0.999f64] {
+        let last = 0.0
+        let rest = 1.0
+        for i in 0..vals.len() {
+            let y = vals[i].to_f64()
+            if !std.f64.is_finite(y) {
+                if i < 1000 { assert std.f64.is_nan(vw_smooth(vals, i, w)) }
+                continue
+            }
+            last = last * w + (1.0 - w) * y
+            rest = rest * w
+            if i < 40 || i % 2999 == 0 || i == vals.len() - 1 {
+                assert std.f64.abs(vw_smooth(vals, i, w) - last / (1.0 - rest)) < 0.0000001
+            }
+        }
+    }
+}
+
+test "ss_tooltip lists the nearest runs first" {
+    let hits: Vec<vw_Hit> = []
+    for d in [5.0f32, 3.0e38f32, 1.0f32, 5.0f32, 0.5f32] {
+        hits.push(vw_Hit { run: tb_core.RunId { ix: hits.len().to_u32() }, step: 0, x: 0.0, raw: 0.0, y: 0.0, px: 0.0, py: 0.0, dot: false, dist: d })
+    }
+    vw_rank(mut hits)
+    let order: Vec<u32> = [h.run.ix for h in hits]
+    assert order == [4u32, 2u32, 0u32, 3u32, 1u32]
+}
+
+test "ss_the directory shown is the root of the first loaded run" {
+    let a = ss_app(0, 2)
+    assert vw_root(a) == ""
+    a.store.runs[1].name = "exp/seed1"
+    a.files.push([])
+    a.files.push([FileCursor { path: "/logs/exp/seed1/events.out.tfevents.1", kind: .TfEvents }])
+    assert vw_root(a) == "/logs"
+    a.store.runs[1].name = "."
+    assert vw_root(a) == "/logs/exp/seed1"
+}
