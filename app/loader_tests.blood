@@ -1,0 +1,353 @@
+namespace tensorblood
+
+fn ld_varint(mut out: std.bytes.Bytes, x: u64) {
+    let v = x
+    while v >= 128 { out.push_byte(((v & 127) | 128).to_u8()); v = v >> 7 }
+    out.push_byte(v.to_u8())
+}
+fn ld_frame(mut out: std.bytes.Bytes, payload: [u8]) {
+    let at = out.len()
+    out.push_u64_le(payload.len())
+    let c = tb_core.tf_mask(std.hash.crc32c(out.view_of()[at..at + 8]))
+    out.push_u32_le(c)
+    out.push_bytes(payload)
+    out.push_u32_le(tb_core.tf_mask(std.hash.crc32c(payload)))
+}
+fn ld_version(mut out: std.bytes.Bytes) {
+    let p = std.bytes.Bytes.new()
+    p.push_byte(0x1au8)
+    p.push_byte(13u8)
+    p.push_str("brain.Event:2")
+    ld_frame(mut out, p)
+}
+/// One scalar event at wall time `1000 + step`.
+fn ld_point(mut out: std.bytes.Bytes, tag: str, step: u64, val: f32) {
+    let v = std.bytes.Bytes.new()
+    v.push_byte(10u8)
+    ld_varint(mut v, tag.len())
+    v.push_str(tag)
+    v.push_byte(21u8)
+    v.push_u32_le(std.f32.to_bits(val))
+    let p = std.bytes.Bytes.new()
+    p.push_byte(9u8)
+    p.push_u64_le(std.f64.to_bits(1000.0 + step.to_f64()))
+    p.push_byte(16u8)
+    ld_varint(mut p, step)
+    let s = std.bytes.Bytes.new()
+    s.push_byte(10u8)
+    ld_varint(mut s, v.len())
+    s.push_bytes(v)
+    p.push_byte(42u8)
+    ld_varint(mut p, s.len())
+    p.push_bytes(s)
+    ld_frame(mut out, p)
+}
+/// An event file of `n` points of `tag`: steps `0..n`, values `base + step`.
+fn ld_events(tag: str, n: u64, base: f32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    ld_version(mut out)
+    for i in 0..n { ld_point(mut out, tag, i, base + i.to_f32()) }
+    out
+}
+fn ld_put(root: str, rel: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(root, rel)
+    if std.bytes.rfind_byte(path, '/') is .Some(i) { std.sys.Fs.make_dir_all(path[0..i])? }
+    std.sys.Fs.write(path, data.to_vec())?
+}
+fn ld_repeat(path: str, block: [u8], times: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    for _ in 0..times { std.sys.Fs.write_all(fd, block)? }
+}
+fn ld_vals(d: tb_core.RunData, tag: str) -> Vec<f32> {
+    let out: Vec<f32> = []
+    if d.tag_ix.index_of_slice_opt(std.bytes.of_str(tag)) is .Some(slot) {
+        for v in d.series[d.tag_ix.values_view()[slot].to_u64()].vals { out.push(v) }
+    }
+    out
+}
+fn ld_names(dirs: Vec<RunDir>) -> str {
+    let out = ""
+    for d in dirs {
+        out.push("${d.name}:")
+        for f in d.files { out.push(" $f") }
+        out.push(";")
+    }
+    out
+}
+fn ld_one(root: str) -> RunLoad needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dirs = discover(root)?
+    assert dirs.len() == 1
+    load_run(tb_core.RunId { ix: 7u32 }, dirs[0], .Verify)
+}
+
+test "ld_discover names runs relative to the root in byte order" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("ld")?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path().clone()
+        for f in ["b.csv", "a.jsonl", "notes.txt", "run/B/x.csv", "run/a/events.out.tfevents.2", "run/a/events.out.tfevents.10", "run-1/x.csv", "empty/readme.md"] { ld_put(root, f, b"")? }
+        // '-' sorts before '/', which only a sort of whole names gets right.
+        assert ld_names(discover(root)?) == ".: a.jsonl b.csv;run-1: x.csv;run/B: x.csv;run/a: events.out.tfevents.10 events.out.tfevents.2;"
+        assert ld_names(discover(std.path.join(root, "run/a"))?) == ".: events.out.tfevents.10 events.out.tfevents.2;"
+        assert discover(root)?[3].path == std.path.join(root, "run/a")
+        assert discover(std.path.join(root, "empty"))?.is_empty()
+    }
+}
+
+test "ld_discover fails for a missing root and for a file" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("ld")?
+        defer std.r#test.TempDir.close(move t)?
+        ld_put(t.path(), "x.csv", b"")?
+        for p in ["gone", "x.csv"] {
+            let failed = try { let _ = discover(t.join(p))?; false } catch { std.sys.IoError { .. } => true }
+            assert failed
+        }
+    }
+}
+
+test "ld_symlink loops end and links to other runs are kept" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("ld")?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path().clone()
+        ld_put(root, "a/x.csv", b"")?
+        ld_put(root, "b/y.csv", b"")?
+        std.sys.Fs.symlink(root, std.path.join(root, "a/up"))?
+        std.sys.Fs.symlink(".", std.path.join(root, "a/self"))?
+        std.sys.Fs.symlink("a", std.path.join(root, "latest"))?
+        std.sys.Fs.symlink("ring", std.path.join(root, "ring"))?
+        std.sys.Fs.symlink("nowhere", std.path.join(root, "dangling"))?
+        std.sys.Fs.symlink("../a/x.csv", std.path.join(root, "b/z.csv"))?
+        assert ld_names(discover(root)?) == "a: x.csv;b: y.csv z.csv;latest: x.csv;"
+    }
+}
+
+test "ld_load merges every kind of file in a run" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("ld")?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path().clone()
+        let files: Vec<str> = ["events.out.tfevents.1", "events.out.tfevents.2", "m.jsonl", "m.csv", "trainer_state.json", "config.yaml", "hparams.json"]
+        let bodies: Vec<std.bytes.Bytes> = [
+            ld_events("tf", 3, 0.0), std.bytes.Bytes.new(),
+            std.bytes.Bytes.from_vec(b"{\"step\":4,\"j\":1.5}\n{oops\n{\"step\":5,\"j\":2.5}".to_vec()),
+            std.bytes.Bytes.from_vec(b"step,c\n1,10\n2,20".to_vec()),
+            std.bytes.Bytes.from_vec(b"{\"log_history\":[{\"step\":9,\"t\":0.25}]}".to_vec()),
+            std.bytes.Bytes.from_vec(b"lr:\n  desc: null\n  value: 0.5\n".to_vec()),
+            std.bytes.Bytes.from_vec(b"{\"opt\":\"adam\"}".to_vec()),
+        ]
+        ld_point(mut bodies[1], "tf", 3, 3.0)
+        let total: u64 = 0
+        for i in 0..files.len() { ld_put(root, files[i], bodies[i])?; total += bodies[i].len() }
+        let l = ld_one(root)?
+        assert l.run.ix == 7u32
+        assert ld_vals(l.data, "tf") == [0.0f32, 1.0, 2.0, 3.0]
+        assert ld_vals(l.data, "j") == [1.5f32, 2.5]
+        assert ld_vals(l.data, "c") == [10.0f32, 20.0]
+        assert ld_vals(l.data, "t") == [0.25f32]
+        assert l.data.hparams.len() == 2
+        for h in l.data.hparams {
+            if h.key == "lr" { assert h.val == tb_core.HVal.Num { v: 0.5 } } else { assert h.key == "opt" && h.val == tb_core.HVal.Text { v: "adam" } }
+        }
+        assert l.data.stats.bytes == total
+        assert l.data.stats.scalars == 9 && l.data.stats.bad_lines == 1
+        assert l.data.stats.corrupt_files == 0 && l.data.stats.purged == 0
+        let order = ""
+        for c in l.files {
+            order.push("${c.path[root.len() + 1..c.path.len()]} ")
+            let st = std.sys.Fs.stat(c.path)?
+            assert !c.corrupt && c.off == st.len && c.len == st.len
+            assert c.ino == st.inode && c.dev == st.dev && c.mtime_ns == st.modified.ns
+        }
+        assert order == "events.out.tfevents.1 events.out.tfevents.2 config.yaml hparams.json m.csv m.jsonl trainer_state.json "
+    }
+}
+
+test "ld_tfevents wins over text columns with the same tag" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("ld")?
+        defer std.r#test.TempDir.close(move t)?
+        // Both text names sort before "events", so load order alone would let them in first.
+        ld_put(t.path(), "a.csv", b"step,loss,only_csv\n0,100,7\n1,200,8\n")?
+        ld_put(t.path(), "b.jsonl", b"{\"step\":50,\"loss\":300,\"only_json\":9}\n")?
+        ld_put(t.path(), "events.out.tfevents.1", ld_events("loss", 3, 0.5))?
+        let l = ld_one(t.path())?
+        assert ld_vals(l.data, "loss") == [0.5f32, 1.5, 2.5]
+        assert ld_vals(l.data, "only_csv") == [7.0f32, 8.0] && ld_vals(l.data, "only_json") == [9.0f32]
+        assert l.data.tags.len() == 3
+        // The displaced points stay visible in the counters.
+        assert l.data.stats.scalars == 9 && l.data.stats.purged == 3
+    }
+}
+
+test "ld_text files alone share a tag" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("ld")?
+        defer std.r#test.TempDir.close(move t)?
+        ld_put(t.path(), "a.csv", b"step,loss\n0,1\n")?
+        ld_put(t.path(), "b.jsonl", b"{\"step\":1,\"loss\":2}\n")?
+        let l = ld_one(t.path())?
+        assert ld_vals(l.data, "loss") == [1.0f32, 2.0] && l.data.stats.purged == 0
+    }
+}
+
+test "ld_unreadable files and directories are reported while siblings load" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("ld")?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path().clone()
+        ld_put(root, "ok/x.csv", b"step,v\n0,1\n")?
+        ld_put(root, "mixed/x.csv", b"step,v\n0,2\n")?
+        std.sys.Fs.close(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(std.path.join(root, "mixed/locked.csv")), .CreateNew, 0u32)?)?
+        std.sys.Fs.symlink("nowhere", std.path.join(root, "mixed/gone.jsonl"))?
+        std.sys.Fs.create_dir_mode(std.path.join(root, "sealed"), 0u32)?
+        let dirs = discover(root)?
+        assert ld_names(dirs) == "mixed: gone.jsonl locked.csv x.csv;ok: x.csv;sealed:;"
+        let ls = load_sync(dirs, .Verify, 4)
+        assert ls.len() == 3
+        assert ld_vals(ls[0].data, "v") == [2.0f32] && ls[0].data.stats.corrupt_files == 2
+        for c in ls[0].files { assert c.corrupt == !c.path.ends_with("/x.csv") }
+        assert ld_vals(ls[1].data, "v") == [1.0f32] && ls[1].data.stats.corrupt_files == 0
+        assert ls[2].data.stats.corrupt_files == 1 && ls[2].files.is_empty()
+    }
+}
+
+test "ld_corrupt files of every kind are counted and keep earlier points" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("ld")?
+        defer std.r#test.TempDir.close(move t)?
+        let good = ld_events("loss", 2, 0.0)
+        let bad = good.view_of().to_vec()
+        let last = bad.len() - 5
+        bad[last] = bad[last] ^ 1u8
+        ld_put(t.path(), "tf/events.out.tfevents.1", bad)?
+        ld_put(t.path(), "text/a.csv", b"\"step,v\n1,2")?
+        ld_put(t.path(), "text/trainer_state.json", b"{\"log_history\":[")?
+        ld_put(t.path(), "text/hparams.json", b"")?
+        ld_put(t.path(), "text/config.yaml", b"- 1\n- 2\n")?
+        let dirs = discover(t.path())?
+        let text = load_run(tb_core.RunId { ix: 0u32 }, dirs[0], .Verify)
+        assert text.data.stats.corrupt_files == 4 && text.data.stats.bytes == 35
+        let tf = load_run(tb_core.RunId { ix: 1u32 }, dirs[1], .Verify)
+        assert ld_vals(tf.data, "loss") == [0.0f32]
+        assert tf.data.stats.corrupt_files == 1 && tf.data.stats.bytes == bad.len()
+        assert tf.files[0].corrupt && tf.files[0].off < bad.len()
+        let skip = load_run(tb_core.RunId { ix: 1u32 }, dirs[1], .Skip)
+        assert skip.data.series[0].len() == 2 && skip.data.stats.corrupt_files == 0
+    }
+}
+
+test "ld_records longer than a chunk and cut off at the end" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("ld")?
+        defer std.r#test.TempDir.close(move t)?
+        let f = std.bytes.Bytes.new()
+        ld_version(mut f)
+        ld_point(mut f, "loss", 0, 1.0)
+        // A 5 MiB record that holds only an unknown bytes field, 15.
+        let junk = std.bytes.Bytes.new()
+        junk.push_byte(122u8)
+        ld_varint(mut junk, 5 * LD_CHUNK)
+        junk.resize(junk.len() + 5 * LD_CHUNK, 7u8)
+        ld_frame(mut f, junk)
+        ld_point(mut f, "loss", 1, 2.0)
+        let whole = f.len()
+        ld_point(mut f, "loss", 2, 3.0)
+        ld_put(t.path(), "events.out.tfevents.1", f.view_of()[0..f.len() - 1])?
+        let l = ld_one(t.path())?
+        assert ld_vals(l.data, "loss") == [1.0f32, 2.0]
+        assert l.data.stats.records == 4 && l.data.stats.corrupt_files == 0
+        assert l.data.stats.bytes == f.len() - 1 && l.files[0].off == whole && l.files[0].len == f.len() - 1
+    }
+}
+
+test "ld_chunked reads give the same points as the parser alone" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("ld")?
+        defer std.r#test.TempDir.close(move t)?
+        let n: u64 = 60000
+        let lines = std.bytes.Bytes.new()
+        for i in 0..n { lines.push_str("{\"step\":$i,\"loss\":$i}\n") }
+        let events = ld_events("loss", n, 0.0)
+        assert lines.len() > LD_CHUNK && events.len() > 2 * LD_CHUNK
+        ld_put(t.path(), "a/x.jsonl", lines)?
+        ld_put(t.path(), "b/events.out.tfevents.1", events)?
+        for dir in discover(t.path())? {
+            let l = load_run(tb_core.RunId { ix: 0u32 }, dir, .Verify)
+            assert l.data.series[0].len() == n && l.data.stats.bad_lines == 0
+            let same = true
+            for i in 0..n { if l.data.series[0].step(i) != i.to_i64() || l.data.series[0].vals[i] != i.to_f32() { same = false } }
+            assert same
+        }
+    }
+}
+
+test "ld_all sends every run once and leaves an unterminated line to the watcher" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("ld")?
+        defer std.r#test.TempDir.close(move t)?
+        for i in 0..20u64 { ld_put(t.path(), "r${10 + i}/x.csv", std.bytes.of_str("step,v\n0,$i\n1,5"))? }
+        let dirs = discover(t.path())?
+        let ch: std.sync.Channel<RunLoad> = std.sync.Channel.new(2)
+        let seen = std.buf.filled<bool>(20, false)
+        scope {
+            let task = fork { load_all(ch, dirs, .Verify, 0) }
+            for _ in 0..20u64 {
+                let .Ok(l) = try ch.recv() else { break }
+                let ix = l.run.ix.to_u64()
+                assert !seen[ix]
+                seen[ix] = true
+                assert ld_vals(l.data, "v") == [ix.to_f32()]
+                assert l.files[0].off == l.files[0].len - 3 && l.files[0].line.line == 1
+            }
+            std.tasks.Task.join_ok(move task)
+        }
+        for i in 0..20u64 { assert seen[i] }
+        assert ch.len() == 0 && !ch.is_closed()
+        std.sync.Channel.release(move ch)
+    }
+}
+
+test "ld_order puts the largest run first" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("ld")?
+        defer std.r#test.TempDir.close(move t)?
+        ld_put(t.path(), "a/x.csv", b"12")?
+        ld_put(t.path(), "b/x.csv", b"1234")?
+        ld_put(t.path(), "c/x.csv", b"1")?
+        ld_put(t.path(), "c/y.csv", b"12")?
+        assert ld_order(discover(t.path())?) == [1u64, 2, 0]
+    }
+}
+
+test "ld_quitting a load exits quickly, blocked on the channel or inside a file" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("ld")?
+        defer std.r#test.TempDir.close(move t)?
+        for i in 0..8u64 { ld_put(t.path(), "small/r$i/x.csv", b"step,v\n0,1\n")? }
+        // Large enough that the parser is still inside it when the load is cancelled.
+        let block = ld_events("loss", 27000, 0.0)
+        std.sys.Fs.make_dir_all(t.join("big"))?
+        ld_repeat(t.join("big/events.out.tfevents.1"), block, 200 * LD_CHUNK / block.len())?
+        for sub in ["small", "big"] {
+            let dirs = discover(t.join(sub))?
+            let ch: std.sync.Channel<RunLoad> = std.sync.Channel.new(1)
+            let t0: u64 = 0
+            scope {
+                let task = fork { load_all(ch, dirs, .Verify, 2) }
+                std.sys.Clock.sleep(std.time.millis(100))
+                assert ch.len() == (if sub == "small" { 1 } else { 0 })
+                t0 = std.perf.now_ns()
+                ch.close()
+                std.tasks.Task.cancel(move task)
+            }
+            let took = (std.perf.now_ns() - t0) / 1000000
+            assert took < 1000
+            // Nothing half-loaded was sent.
+            assert ch.len() == (if sub == "small" { 1 } else { 0 })
+            std.sync.Channel.release(move ch)
+        }
+    }
+}

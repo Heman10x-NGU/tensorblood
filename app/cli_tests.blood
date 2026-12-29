@@ -1,0 +1,172 @@
+namespace tensorblood
+
+/// The message of a refused command line, or "" when it is accepted.
+fn cl_refusal(args: Vec<str>) -> str { try { let _ = parse_args(args)?; "" } catch { Usage { msg } => msg.clone() } }
+
+fn cl_store(names: Vec<str>) -> tb_core.RunStore {
+    let s = tb_core.RunStore.new()
+    for n in names { let _ = s.reserve_run(n) }
+    s
+}
+/// What `--dump-summary` prints for a directory loaded with `workers`.
+fn cl_dump(root: str, workers: u64) -> str needs { std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let dirs = discover(root)?
+    let s = tb_core.RunStore.new()
+    for d in dirs { let _ = s.reserve_run(d.name) }
+    for l in move load_sync(dirs, .Verify, workers) {
+        let RunLoad { run, data, .. } = move l
+        s.fill(run, move data)
+    }
+    std.sys.Stdio.Capture.clear_stdout()
+    dump_summary(s)
+    std.sys.Stdio.Capture.stdout_text()?
+}
+
+test "cl_defaults open the working directory in a window" {
+    assert parse_args([])? == Opts { dir: "." }
+    assert parse_args(["logs"])? == Opts { dir: "logs" }
+}
+
+test "cl_every flag is read, in any order" {
+    assert parse_args(["--size", "800x600", "logs", "--workers", "3", "--no-crc"])? == Opts { dir: "logs", crc: .Skip, width: 800.0, height: 600.0, workers: 3 }
+    assert parse_args(["logs", "--render-png", "o.png"])? == Opts { dir: "logs", mode: .Render { png: "o.png", frames: 1, sweep: false } }
+    assert parse_args(["--sweep", "--render-frames", "110", "--render-png", "o.png", "logs"])? == Opts { dir: "logs", mode: .Render { png: "o.png", frames: 110, sweep: true } }
+    assert parse_args(["logs", "--bench"])? == Opts { dir: "logs", mode: .Bench }
+    assert parse_args(["logs", "--dump-summary", "--workers", "0"])? == Opts { dir: "logs", mode: .DumpSummary }
+}
+
+test "cl_bad arguments are refused with a reason" {
+    let cases: Vec<Vec<str>> = [
+        ["--size"], ["--size", "800"], ["--size", "0x600"], ["--size", "800x"], ["--size", "8x6x4"], ["--size", "+8x6"], ["--size", "800x20000"],
+        ["--workers"], ["--workers", "-1"], ["--workers", "two"], ["--workers", "--no-crc"], ["--workers", "99999999999999999999"],
+        ["a", "b"], [""], ["--nope"], ["-h"],
+        ["--bench"], ["--dump-summary"], ["--render-png", "o.png"],
+        ["a", "--render-png"], ["a", "--render-png", "--sweep"], ["a", "--render-png", "o.png", "--render-frames", "0"],
+        ["a", "--sweep"], ["a", "--render-frames", "3"], ["a", "--bench", "--dump-summary"], ["a", "--bench", "--render-png", "o.png"],
+    ]
+    for c in cases { assert cl_refusal(c.clone()).contains("usage: tensorblood") }
+    assert cl_refusal(["--workers"]).starts_with("--workers needs a number")
+}
+
+test "cl_host flags are refused wherever they stand" {
+    for f in ["--headless-render", "--headless-daemon", "--frames"] {
+        assert cl_refusal([f.clone()]).starts_with("$f is not")
+        assert cl_refusal(["logs", "--bench", f.clone(), "3"]).starts_with("$f is not")
+        assert cl_refusal(["logs", "$f=3"]).starts_with("$f is not")
+        // The host scans every argument, so a value is no hiding place.
+        assert cl_refusal(["logs", "--render-png", f.clone()]).starts_with("$f is not")
+    }
+}
+
+test "cl_host script variable blocks rendering and benchmarks only" {
+    provide { std.sys.Env.Test } {
+        let blocked = [parse_args(["a", "--bench"])?, parse_args(["a", "--render-png", "o.png"])?]
+        let free = [parse_args(["a"])?, parse_args(["a", "--dump-summary"])?]
+        for o in blocked { cl_check_env(o)? }
+        for value in ["script.txt", ""] {
+            std.sys.Env.Test.set("BLOOD_UI_HEADLESS_SCRIPT", value)
+            for o in free { cl_check_env(o)? }
+            for o in blocked {
+                let msg = try { cl_check_env(o)?; "" } catch { Usage { msg } => msg.clone() }
+                assert msg.contains("BLOOD_UI_HEADLESS_SCRIPT")
+            }
+        }
+    }
+}
+
+// The digests below come from a separate Python CRC32C over struct.pack("<qdI", step, wall, bits).
+test "cl_summary format, order, extremes and digests" {
+    provide { std.sys.Stdio.Capture } {
+        let s = cl_store(["b", "a/x", "a"])
+        let b = tb_core.RunData.new()
+        let z = b.tag(b"z")
+        for i in 0..10000u64 { b.push(z, i.to_i64() * 3, i.to_f64(), i.to_f32()) }
+        let _ = b.tag(b"histogram without points")
+        let nan = b.tag(b"nan")
+        b.push(nan, 1, 0.0, std.f32.from_bits(0xffc00001u32))
+        b.stats.bytes = 5
+        b.stats.bad_lines = 2
+        s.fill(tb_core.RunId { ix: 0u32 }, move b)
+        let a = tb_core.RunData.new()
+        let q = a.tag(b"q\"\n")
+        a.push(q, 5, 1.5, std.f32.NAN)
+        a.push(q, -3, 2.25, -0.0)
+        a.push(q, 9007199254740993, 3.0, 0.0)
+        a.push(q, 7, 0.1, std.f32.INFINITY)
+        a.push(q, 8, 4.0, -0.0)
+        a.stats = tb_core.ParseStats { bytes: 1, records: 2, scalars: 5, skipped_non_scalar: 3, bad_lines: 4, corrupt_files: 5, purged: 6 }
+        s.fill(tb_core.RunId { ix: 2u32 }, move a)
+        dump_summary(s)
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"run\":\"a\",\"tag\":\"q\\\"\\n\",\"n\":5,\"first_step\":5,\"last_step\":8,\"min_bits\":\"80000000\",\"max_bits\":\"80000000\",\"digest\":\"9625f070\"}\n{\"run\":\"b\",\"tag\":\"nan\",\"n\":1,\"first_step\":1,\"last_step\":1,\"min_bits\":null,\"max_bits\":null,\"digest\":\"a0d9f557\"}\n{\"run\":\"b\",\"tag\":\"z\",\"n\":10000,\"first_step\":0,\"last_step\":29997,\"min_bits\":\"00000000\",\"max_bits\":\"461c3c00\",\"digest\":\"9f2a9c3b\"}\n{\"stats\":{\"bytes\":6,\"records\":2,\"scalars\":10006,\"skipped_non_scalar\":3,\"bad_lines\":6,\"corrupt_files\":5,\"purged\":6}}\n"
+    }
+}
+
+test "cl_summary sorts runs by name" {
+    provide { std.sys.Stdio.Capture } {
+        let s = cl_store(["b", "a/x", "a", "a-1"])
+        for r in 0..4u32 {
+            let d = tb_core.RunData.new()
+            let t = d.tag(b"t")
+            d.push(t, 0, 0.0, 0.0)
+            s.fill(tb_core.RunId { ix: r }, move d)
+        }
+        dump_summary(s)
+        let order = ""
+        for line in std.sys.Stdio.Capture.stdout_text()?.split("\n") {
+            if line.starts_with("{\"run\":\"") { order.push("${line.split("\"")[3]} ") }
+        }
+        assert order == "a a-1 a/x b "
+    }
+}
+
+test "cl_summary is the same with 1 and 8 workers" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("cl")?
+        defer std.r#test.TempDir.close(move t)?
+        for i in 0..24u64 {
+            ld_put(t.path(), "r$i/events.out.tfevents.1", ld_events("loss", 20 + 37 * (i % 5), i.to_f32()))?
+            ld_put(t.path(), "r$i/m.csv", std.bytes.of_str("step,loss,acc\n0,9,$i\n1,9,NaN\n"))?
+        }
+        let one = cl_dump(t.path(), 1)?
+        assert one.split("\n").len() == 24 * 2 + 2
+        for _ in 0..3u64 { assert cl_dump(t.path(), 8)? == one }
+    }
+}
+
+test "cl_summary of the golden event file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("cl")?
+        defer std.r#test.TempDir.close(move t)?
+        let f = std.bytes.Bytes.new()
+        let _ = f.push_hex_decoded("1800000000000000a37f4b22090000000000408f401a0d627261696e2e4576656e743a3273ae6b561500000000000000d6ab6b2b090000000000408f402a0a0a080a016c1500000000fc3efd9f")?
+        ld_put(t.path(), "events.out.tfevents.1", f)?
+        assert cl_dump(t.path(), 0)? == "{\"run\":\".\",\"tag\":\"l\",\"n\":1,\"first_step\":0,\"last_step\":0,\"min_bits\":\"00000000\",\"max_bits\":\"00000000\",\"digest\":\"0b64688e\"}\n{\"stats\":{\"bytes\":77,\"records\":2,\"scalars\":1,\"skipped_non_scalar\":0,\"bad_lines\":0,\"corrupt_files\":0,\"purged\":0}}\n"
+    }
+}
+
+test "cl_bench prints one object and names broken files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("cl")?
+        defer std.r#test.TempDir.close(move t)?
+        let good = ld_events("loss", 3, 0.0)
+        ld_put(t.path(), "a/events.out.tfevents.1", good)?
+        ld_put(t.path(), "b/trainer_state.json", b"{")?
+        assert bench(Opts { dir: t.path().clone(), mode: .Bench, crc: .Skip, workers: 2 }) == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.starts_with("{\"runs\":2,\"files\":2,\"bytes\":${good.len() + 1},\"records\":4,\"scalars\":3,\"corrupt_files\":1,\"crc\":false,\"workers\":2,\"discover_us\":")
+        let v = std.json.decode<std.json.Value>(out)?
+        let us = v.get_view("load_us")
+        assert us is .Some(_) && v.get_view("discover_us") is .Some(_)
+        let rss = std.num.parse_u64(out.split("\"peak_rss_bytes\":")[1].split("}")[0])?
+        assert rss > 1000000
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("b/trainer_state.json")
+    }
+}
+
+test "cl_bench exits with 3 for an unreadable directory" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        assert bench(Opts { dir: "/nonexistent/tensorblood", mode: .Bench }) == 3u8
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("/nonexistent/tensorblood")
+    }
+}

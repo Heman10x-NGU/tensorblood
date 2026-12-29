@@ -1,5 +1,202 @@
+/// Arguments, `--dump-summary` and `--bench`. Formats: docs/SYSTEM_DESIGN.md section 5.1.
 namespace tensorblood
-// STUB(T1E)
-pub fn parse_args(_args: [str]) -> Opts fails { Usage } { fail Usage { msg: "stub" } }
-pub fn dump_summary(_s: tb_core.RunStore) needs { std.sys.Stdio } {}
-pub fn bench(_o: Opts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } { 1u8 }
+
+const CL_USAGE: str = "usage: tensorblood [DIR] [--size WxH] [--workers N] [--no-crc]\n       tensorblood DIR --render-png OUT.png [--render-frames N] [--sweep]\n       tensorblood DIR --bench\n       tensorblood DIR --dump-summary"
+/// The native window host reads the process arguments itself and acts on these.
+const CL_HOST_FLAGS: [str; 3] = ["--headless-render", "--headless-daemon", "--frames"]
+/// The native window host replays fake input from this.
+const CL_HOST_SCRIPT: str = "BLOOD_UI_HEADLESS_SCRIPT"
+/// The largest texture side a Metal GPU takes.
+const CL_MAX_SIDE: u64 = 16384
+
+fn cl_bad(msg: str) -> Usage { Usage { msg: "$msg\n$CL_USAGE" } }
+
+/// The value after flag `args[i]`.
+fn cl_value(args: [str], i: u64, what: str) -> str fails { Usage } {
+    if i + 1 >= args.len() || args[i + 1].is_empty() || args[i + 1].starts_with("--") { fail cl_bad("${args[i]} needs $what") }
+    args[i + 1].clone()
+}
+
+/// Decimal digits only.
+fn cl_num(s: str) -> Option<u64> {
+    if s.starts_with("+") { return .None }
+    try { .Some(std.num.parse_u64(s)?) } catch { _ => .None }
+}
+
+fn cl_size(s: str) -> Option<(f32, f32)> {
+    let parts = s.split("x")
+    if parts.len() != 2 { return .None }
+    let .Some(w) = cl_num(parts[0]) else { return .None }
+    let .Some(h) = cl_num(parts[1]) else { return .None }
+    if w == 0 || h == 0 || w > CL_MAX_SIDE || h > CL_MAX_SIDE { return .None }
+    .Some((w.to_f32(), h.to_f32()))
+}
+
+/// `args` excludes the program name. Without `DIR`, the window opens the working directory.
+/// `main` must call `cl_check_env` on the result, because this signature cannot read the environment.
+pub fn parse_args(args: [str]) -> Opts fails { Usage } {
+    // The host scans every argument, so one of its flags is refused even where a value belongs.
+    for a in args { for f in CL_HOST_FLAGS { if a == f || a.starts_with("$f=") { fail cl_bad("$f is not a tensorblood flag") } } }
+    let o = Opts { dir: "" }
+    let modes: u64 = 0
+    let png: Option<str> = .None
+    let frames: Option<u64> = .None
+    let sweep = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a: view str = args[i]
+        if a == "--size" {
+            let .Some(wh) = cl_size(cl_value(args, i, "WxH")?) else { fail cl_bad("--size needs WxH, two whole numbers from 1 to $CL_MAX_SIDE") }
+            o.width = wh.0
+            o.height = wh.1
+            i += 1
+        } else if a == "--workers" {
+            let .Some(n) = cl_num(cl_value(args, i, "a number")?) else { fail cl_bad("--workers needs a whole number") }
+            o.workers = n
+            i += 1
+        } else if a == "--render-png" {
+            png = .Some(cl_value(args, i, "a file name")?)
+            modes += 1
+            i += 1
+        } else if a == "--render-frames" {
+            let n = cl_num(cl_value(args, i, "a number")?) ?? 0
+            if n == 0 { fail cl_bad("--render-frames needs a whole number above 0") }
+            frames = .Some(n)
+            i += 1
+        } else if a == "--no-crc" { o.crc = .Skip }
+        else if a == "--sweep" { sweep = true }
+        else if a == "--bench" { o.mode = .Bench; modes += 1 }
+        else if a == "--dump-summary" { o.mode = .DumpSummary; modes += 1 }
+        else if a.starts_with("-") { fail cl_bad("unknown flag $a") }
+        else if a.is_empty() { fail cl_bad("DIR is empty") }
+        else if !o.dir.is_empty() { fail cl_bad("more than one DIR: ${o.dir} and $a") }
+        else { o.dir = a.to_owned() }
+        i += 1
+    }
+    if modes > 1 { fail cl_bad("--render-png, --bench and --dump-summary exclude each other") }
+    if png is .None && (sweep || frames is .Some(_)) { fail cl_bad("--render-frames and --sweep need --render-png") }
+    if png is .Some(p) { o.mode = .Render { png: p.clone(), frames: frames ?? 1, sweep } }
+    if o.dir.is_empty() {
+        if modes > 0 { fail cl_bad("DIR is missing") }
+        o.dir = "."
+    }
+    o
+}
+
+/// Refuses to render or benchmark while the variable that makes the host replay fake input is set, even to nothing.
+fn cl_check_env(o: Opts) needs { std.sys.Env } fails { Usage } {
+    if (o.mode is .Render { .. } || o.mode is .Bench) && std.sys.Env.var_bytes(CL_HOST_SCRIPT) is .Some(_) {
+        fail cl_bad("unset $CL_HOST_SCRIPT first: it replays fake input")
+    }
+}
+
+/// CRC32C over each point's step (i64 LE), wall (f64 LE) and value (f32 LE, every NaN written as 0x7fc00000).
+fn cl_digest(s: tb_core.Series, mut buf: std.bytes.Bytes) -> u32 {
+    let crc: u32 = 0
+    buf.clear()
+    for i in 0..s.len() {
+        let v = s.vals[i]
+        buf.push_u64_le(s.step(i).to_u64())
+        buf.push_u64_le(std.f64.to_bits(s.wall(i)))
+        buf.push_u32_le(if std.f32.is_nan(v) { 0x7fc00000u32 } else { std.f32.to_bits(v) })
+        if buf.len() >= 65536 {
+            crc = std.hash.crc32c_from(crc, buf)
+            buf.clear()
+        }
+    }
+    std.hash.crc32c_from(crc, buf)
+}
+
+fn cl_push_hex(mut out: std.bytes.Bytes, bits: Option<u32>) {
+    match bits {
+        .Some(b) => {
+            out.push_byte('"')
+            out.push_hex(b.to_u64(), 8, .Lower)
+            out.push_byte('"')
+        }
+        .None => out.push_str("null")
+    }
+}
+
+fn cl_push_series(mut out: std.bytes.Bytes, run: str, tag: [u8], s: tb_core.Series, mut scratch: std.bytes.Bytes) {
+    let lo: Option<f32> = .None
+    let hi: Option<f32> = .None
+    for v in s.vals {
+        if !std.f32.is_finite(v) { continue }
+        // Strict, so that of two equal extremes (0.0 and -0.0) the first one is reported.
+        if lo is .Some(x) && !(v < x) {} else { lo = .Some(v) }
+        if hi is .Some(x) && !(v > x) {} else { hi = .Some(v) }
+    }
+    out.push_str("{\"run\":")
+    std.json.push_str(mut out, run)
+    out.push_str(",\"tag\":")
+    std.json.push_str(mut out, std.text.from_utf8_lossy(tag))
+    out.push_str(",\"n\":${s.len()},\"first_step\":${s.step(0)},\"last_step\":${s.step(s.len() - 1)},\"min_bits\":")
+    cl_push_hex(mut out, if lo is .Some(x) { .Some(std.f32.to_bits(x)) } else { .None })
+    out.push_str(",\"max_bits\":")
+    cl_push_hex(mut out, if hi is .Some(x) { .Some(std.f32.to_bits(x)) } else { .None })
+    out.push_str(",\"digest\":")
+    cl_push_hex(mut out, .Some(cl_digest(s, mut scratch)))
+    out.push_str("}\n")
+}
+
+fn cl_add(mut a: tb_core.ParseStats, b: tb_core.ParseStats) {
+    a.bytes += b.bytes
+    a.records += b.records
+    a.scalars += b.scalars
+    a.skipped_non_scalar += b.skipped_non_scalar
+    a.bad_lines += b.bad_lines
+    a.corrupt_files += b.corrupt_files
+    a.purged += b.purged
+}
+
+fn cl_write(out: std.bytes.Bytes) -> bool needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(out)?; true } catch {
+        std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("tensorblood: cannot write $path: ${kind.message()}"); false }
+    }
+}
+
+/// One JSON line per series that has points, by run name bytes and then tag bytes, and a last line with the summed
+/// `ParseStats`. A tag without points, such as a histogram, is not a scalar series, and TensorBoard lists none either.
+pub fn dump_summary(s: tb_core.RunStore) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    let scratch = std.bytes.Bytes.new()
+    let total = tb_core.ParseStats {}
+    let runs: Vec<u64> = []
+    for r in 0..s.runs.len() { runs.push(r) }
+    runs.sort_by { a, b => std.bytes.cmp(s.runs[a].name, s.runs[b].name) }
+    for r in runs {
+        cl_add(mut total, s.runs[r].data.stats)
+        let tags: Vec<u64> = []
+        for t in 0..s.runs[r].data.tags.len() { if s.runs[r].data.series[t].len() > 0 { tags.push(t) } }
+        tags.sort_by { a, b => std.bytes.cmp(s.runs[r].data.tags[a], s.runs[r].data.tags[b]) }
+        for t in tags { cl_push_series(mut out, s.runs[r].name, s.runs[r].data.tags[t], s.runs[r].data.series[t], mut scratch) }
+    }
+    out.push_str("{\"stats\":{\"bytes\":${total.bytes},\"records\":${total.records},\"scalars\":${total.scalars},\"skipped_non_scalar\":${total.skipped_non_scalar},\"bad_lines\":${total.bad_lines},\"corrupt_files\":${total.corrupt_files},\"purged\":${total.purged}}}\n")
+    let _ = cl_write(out)
+}
+
+/// Discovers and loads `o.dir` once, then prints one JSON object. Exit code 0, 3 for an unreadable directory, or 1
+/// when stdout fails. `crc` is whether payload checksums were checked, and `workers` is the number in effect.
+pub fn bench(o: Opts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let workers = if o.workers == 0 { std.tasks.Tasks.width() } else { o.workers }
+    let t0 = std.perf.now_ns()
+    let dirs = try { discover(o.dir)? } catch {
+        std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("tensorblood: cannot read $path: ${kind.message()}"); return 3u8 }
+    }
+    let t1 = std.perf.now_ns()
+    let loads = load_sync(dirs, o.crc, workers)
+    let t2 = std.perf.now_ns()
+    let total = tb_core.ParseStats {}
+    let files: u64 = 0
+    for l in loads {
+        cl_add(mut total, l.data.stats)
+        files += l.files.len()
+        for f in l.files { if f.corrupt { std.sys.Stdio.eprintln("tensorblood: unreadable or corrupt: ${f.path}") } }
+    }
+    for d in dirs { if d.files.is_empty() { std.sys.Stdio.eprintln("tensorblood: unreadable directory: ${d.path}") } }
+    let rss = match std.perf.peak_rss_bytes() { .Some(b) => "$b", .None => "null" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"runs\":${dirs.len()},\"files\":$files,\"bytes\":${total.bytes},\"records\":${total.records},\"scalars\":${total.scalars},\"corrupt_files\":${total.corrupt_files},\"crc\":${o.crc is .Verify},\"workers\":$workers,\"discover_us\":${(t1 - t0) / 1000},\"load_us\":${(t2 - t1) / 1000},\"peak_rss_bytes\":$rss}\n")
+    if cl_write(out) { 0u8 } else { 1u8 }
+}

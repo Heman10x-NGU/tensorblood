@@ -1,6 +1,212 @@
+/// Finds run directories and loads them. Rules: docs/SYSTEM_DESIGN.md sections 4.3 and 6.1.
 namespace tensorblood
-// STUB(T1E)
-pub fn discover(_root: str) -> Vec<RunDir> needs { std.sys.Fs } fails { std.sys.IoError } { [] }
-pub fn load_run(run: tb_core.RunId, _dir: RunDir, _crc: tb_core.Crc) -> RunLoad needs { std.sys.Fs } { RunLoad { run, data: tb_core.RunData.new() } }
-pub fn load_all(_ch: std.sync.Channel<RunLoad>, _dirs: Vec<RunDir>, _crc: tb_core.Crc, _workers: u64) needs { std.sys.Fs, std.tasks.Tasks } {}
-pub fn load_sync(_dirs: Vec<RunDir>, _crc: tb_core.Crc, _workers: u64) -> Vec<RunLoad> needs { std.sys.Fs, std.tasks.Tasks } { [] }
+
+/// Bytes asked for per read.
+const LD_CHUNK: u64 = 1048576
+/// The most one record, or one whole-file document, may need in memory. Anything larger counts as corrupt.
+const LD_MAX_BUF: u64 = 1073741824
+
+/// Identifies a directory, whatever path leads to it.
+@derive(Copy, Eq)
+struct LdDirId { dev: u64, ino: u64, ino_hi: u64 }
+
+fn ld_stat(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+}
+
+/// Adds `path` and everything below it. `above` holds the directories on the way down, so a link back to one of
+/// them ends there, while a link to a sibling run is still its own run, as in TensorBoard.
+fn ld_walk(path: str, name: str, mut above: Vec<LdDirId>, mut out: Vec<RunDir>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = ld_stat(path)?
+    let id = LdDirId { dev: st.dev, ino: st.inode, ino_hi: st.inode_hi }
+    for a in above { if a == id { return } }
+    let listing = std.sys.Fs.list_lossless(path)?
+    above.push(id)
+    let files: Vec<str> = []
+    for e in listing.entries {
+        let child = std.path.join(path, e.name)
+        let is_log = tb_core.classify(e.name) is .Some(_)
+        let kind = e.kind
+        if kind != .File && kind != .Dir {
+            // A link that leads nowhere holds no data, unless its name says it should be a log.
+            kind = try { ld_stat(child)?.kind } catch { std.sys.IoError { .. } => .Other }
+        }
+        if kind != .Dir {
+            if is_log { files.push(e.name.clone()) }
+            continue
+        }
+        let sub = if name == "." { e.name.clone() } else { std.path.join(name, e.name) }
+        try { ld_walk(child, sub, mut above, mut out)? } catch {
+            std.sys.IoError { kind: why, .. } => {
+                // Deleted since the listing: nothing to report. Otherwise `load_run` reports the empty entry.
+                if why != .NotFound { out.push(RunDir { name: sub.clone(), path: child.clone() }) }
+            }
+        }
+    }
+    for raw in listing.invalid {
+        // No `str` can spell this path, so opening it fails, and `load_run` reports it.
+        let shown = std.text.from_utf8_lossy(raw)
+        let is_dir = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path).join(raw))?.kind == .Dir } catch { std.sys.IoError { .. } => false }
+        if is_dir { out.push(RunDir { name: if name == "." { shown.clone() } else { std.path.join(name, shown) }, path: std.path.join(path, shown) }) }
+        else if tb_core.classify(shown) is .Some(_) { files.push(shown.clone()) }
+    }
+    above.truncate(above.len() - 1)
+    if files.len() > 0 {
+        files.sort_by { a, b => std.bytes.cmp(a, b) }
+        out.push(RunDir { name: name.clone(), path: path.clone(), files: move files })
+    }
+}
+
+/// Every directory at or below `root` that holds log files, in byte order of name. `RunDir.files` holds names
+/// relative to `RunDir.path`. A directory that cannot be read is kept with no files, so that loading reports it.
+/// Fails only when `root` itself cannot be read.
+pub fn discover(root: str) -> Vec<RunDir> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<RunDir> = []
+    let above: Vec<LdDirId> = []
+    ld_walk(root, ".", mut above, mut out)?
+    out.sort_by { a, b => std.bytes.cmp(a.name, b.name) }
+    out
+}
+
+/// Gives `buf` to the parser for `kind`. `last`: the file ends with `buf`. `eof`: an unterminated last line is complete.
+fn ld_feed(mut d: tb_core.RunData, kind: tb_core.FileKind, mut line: tb_core.LineState, buf: [u8], crc: tb_core.Crc, last: bool, eof: bool) -> tb_core.Feed {
+    let ok = match kind {
+        .TfEvents => { return tb_core.tfevents_feed(mut d, buf, crc) }
+        .Jsonl => { return tb_core.jsonl_feed(mut d, mut line, buf, last && eof) }
+        .Csv => { return tb_core.csv_feed(mut d, mut line, buf, last && eof) }
+        _ if !last => { return tb_core.Feed { consumed: 0, status: .NeedMore } }
+        .TrainerState => tb_core.trainer_state_load(mut d, buf)
+        .HparamsJson => tb_core.hparams_json_load(mut d, buf)
+        .ConfigYaml => tb_core.config_yaml_load(mut d, buf)
+    }
+    if ok { tb_core.Feed { consumed: buf.len(), status: .Done } } else { tb_core.Feed { consumed: 0, status: .Corrupt } }
+}
+
+/// Reads the file from the start up to its size at open. A record cut off at the end stays unread, for the watcher.
+fn ld_read(mut d: tb_core.RunData, mut c: FileCursor, crc: tb_core.Crc, eof: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Non-blocking, so that a named pipe cannot hang the load before its kind is known.
+    let fd = std.sys.Fs.open(c.path, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    if st.kind != .File { fail std.sys.io(.Invalid, c.path) }
+    c.len = st.len
+    c.ino = st.inode
+    c.dev = st.dev
+    c.mtime_ns = st.modified.ns
+    let buf = std.bytes.Bytes.with_capacity(std.num.min(st.len, LD_CHUNK + 65536))
+    let at: u64 = 0
+    let want = LD_CHUNK
+    while !std.tasks.scope_cancelled() {
+        let ask = std.num.min(want, st.len - at)
+        let got = if ask > 0 { std.sys.Fs.read_at(fd, at, ask, mut buf)? } else { 0 }
+        at += got
+        d.stats.bytes += got
+        // A short read means the file was cut while it was being read.
+        if got < ask { c.len = at }
+        let last = got < ask || at == st.len
+        let f = ld_feed(mut d, c.kind, mut c.line, buf, crc, last, eof)
+        c.off += f.consumed
+        if f.status == .Corrupt { c.corrupt = true }
+        if last || c.corrupt { return }
+        buf.consume(f.consumed)
+        // Nothing complete yet: double what the parser sees, so a long record is scanned few times.
+        want = if f.consumed == 0 { std.num.max(LD_CHUNK, buf.len()) } else { LD_CHUNK }
+        want = std.num.min(want, LD_MAX_BUF - buf.len())
+        if want == 0 { c.corrupt = true; return }
+    }
+}
+
+fn ld_file(mut d: tb_core.RunData, mut files: Vec<FileCursor>, dir: RunDir, name: str, kind: tb_core.FileKind, crc: tb_core.Crc, eof: bool) needs { std.sys.Fs } {
+    let c = FileCursor { path: std.path.join(dir.path, name), kind }
+    try { ld_read(mut d, mut c, crc, eof)? } catch { std.sys.IoError { .. } => { c.corrupt = true } }
+    if c.corrupt { d.stats.corrupt_files += 1 }
+    files.push(move c)
+}
+
+/// Moves what the text files gave into `d`. A tag that a tfevents file defined keeps only its tfevents points; the
+/// text points it displaces count as `purged`, so `scalars - purged` is still the number of points kept.
+fn ld_merge(mut d: tb_core.RunData, move text: tb_core.RunData) {
+    let tb_core.RunData { tags, series, hparams, stats, .. } = move text
+    d.stats.bytes += stats.bytes
+    d.stats.records += stats.records
+    d.stats.scalars += stats.scalars
+    d.stats.skipped_non_scalar += stats.skipped_non_scalar
+    d.stats.bad_lines += stats.bad_lines
+    d.stats.corrupt_files += stats.corrupt_files
+    d.stats.purged += stats.purged
+    let known = d.tags.len()
+    let i: u64 = 0
+    for s in move series {
+        let t = d.tag(tags[i]).to_u64()
+        if t < known { d.stats.purged += s.len() } else { d.series[t] = move s }
+        i += 1
+    }
+    for h in move hparams {
+        let tb_core.HParam { key, val } = move h
+        d.hparam(key, move val)
+    }
+}
+
+/// The cursors come back in load order: event files, then text files, each in byte order of name.
+fn ld_run(run: tb_core.RunId, dir: RunDir, crc: tb_core.Crc, eof: bool) -> RunLoad needs { std.sys.Fs } {
+    let d = tb_core.RunData.new()
+    let files: Vec<FileCursor> = []
+    // `discover` keeps a directory without files only when it could not read it.
+    if dir.files.is_empty() { d.stats.corrupt_files += 1 }
+    for name in dir.files {
+        if tb_core.classify(name) is .Some(kind) && kind == .TfEvents { ld_file(mut d, mut files, dir, name, kind, crc, eof) }
+    }
+    let text = tb_core.RunData.new()
+    for name in dir.files {
+        if tb_core.classify(name) is .Some(kind) && kind != .TfEvents { ld_file(mut text, mut files, dir, name, kind, crc, eof) }
+    }
+    ld_merge(mut d, move text)
+    RunLoad { run, data: move d, files: move files }
+}
+
+/// Loads one run completely; a last line without a newline counts as complete. A file that cannot be read has
+/// `corrupt` set on its cursor and adds one to `corrupt_files`. Stops early only when the calling task is cancelled.
+pub fn load_run(run: tb_core.RunId, dir: RunDir, crc: tb_core.Crc) -> RunLoad needs { std.sys.Fs } {
+    ld_run(run, dir, crc, true)
+}
+
+/// Indices of `dirs`, most bytes first, so that no long run finishes alone.
+fn ld_order(dirs: Vec<RunDir>) -> Vec<u64> needs { std.sys.Fs } {
+    let sizes: Vec<u64> = []
+    let order: Vec<u64> = []
+    for dir in dirs {
+        let sum: u64 = 0
+        for f in dir.files {
+            // Only a scheduling hint: loading reports a file that cannot be read.
+            sum += try { ld_stat(std.path.join(dir.path, f))?.len } catch { std.sys.IoError { .. } => 0 }
+        }
+        order.push(sizes.len())
+        sizes.push(sum)
+    }
+    order.sort_by { a, b => sizes[b].cmp(sizes[a]) }
+    order
+}
+
+fn ld_workers(workers: u64) -> u64 needs { std.tasks.Tasks } { if workers == 0 { std.tasks.Tasks.width() } else { workers } }
+
+/// Loads every run for the window and sends each through `ch` as it finishes. `RunLoad.run` is the index into `dirs`.
+/// A last line without a newline is left for the watcher, because its writer may still be busy with it.
+/// Returns early once `ch` is closed or the calling task is cancelled. Never closes `ch`.
+pub fn load_all(ch: std.sync.Channel<RunLoad>, dirs: Vec<RunDir>, crc: tb_core.Crc, workers: u64) needs { std.sys.Fs, std.tasks.Tasks } {
+    let order = ld_order(dirs)
+    std.tasks.for_n_unordered(dirs.len(), ld_workers(workers)) { k =>
+        if !ch.is_closed() {
+            let l = ld_run(tb_core.RunId { ix: order[k].to_u32() }, dirs[order[k]], crc, false)
+            // A cancelled load is incomplete. A failed send means the receiver is gone; either way the run is dropped.
+            if !std.tasks.scope_cancelled() { let _ = ch.send(move l) }
+        }
+    }
+}
+
+/// Loads every run completely and returns them in the order of `dirs`.
+pub fn load_sync(dirs: Vec<RunDir>, crc: tb_core.Crc, workers: u64) -> Vec<RunLoad> needs { std.sys.Fs, std.tasks.Tasks } {
+    let order = ld_order(dirs)
+    let out = std.tasks.for_n_bounded(dirs.len(), ld_workers(workers)) { k => load_run(tb_core.RunId { ix: order[k].to_u32() }, dirs[order[k]], crc) }
+    out.sort_by { a, b => a.run.ix.cmp(b.run.ix) }
+    out
+}
