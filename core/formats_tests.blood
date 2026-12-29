@@ -1,0 +1,307 @@
+namespace tb_core
+
+fn fm_series(d: RunData, tag: str) -> Option<u64> {
+    let want: [u8] = tag
+    for i in 0..d.tags.len() { if d.tags[i].view_of() == want { return .Some(i) } }
+    .None
+}
+/// Whole numbers print without their ".0", to keep the expected text short.
+fn fm_show(x: f64) -> str {
+    let s = "$x"
+    if s.ends_with(".0") { s[0..s.len() - 2].clone() } else { s }
+}
+/// The points of `tag` as "step:value@wall ...", or "none" when the tag does not exist.
+fn fm_points(d: RunData, tag: str) -> str {
+    let .Some(k) = fm_series(d, tag) else { return "none" }
+    let out = ""
+    for i in 0..d.series[k].len() {
+        if i > 0 { out.push(" ") }
+        out.push("${d.series[k].step(i)}:${fm_show(d.series[k].vals[i].to_f64())}@${fm_show(d.series[k].wall(i))}")
+    }
+    out
+}
+fn fm_tags(d: RunData) -> str {
+    let out = ""
+    for i in 0..d.tags.len() {
+        if i > 0 { out.push(",") }
+        out.push(std.text.from_utf8_lossy(d.tags[i]))
+    }
+    out
+}
+fn fm_params(d: RunData) -> str {
+    let out = ""
+    for i in 0..d.hparams.len() {
+        if i > 0 { out.push("; ") }
+        out.push(d.hparams[i].key)
+        match d.hparams[i].val {
+            .Null => out.push("=null"),
+            .Num { v } => { out.push("=num "); out.push(fm_show(v)) },
+            .Flag { v } => out.push("=flag $v"),
+            .Text { v } => { out.push("=text "); out.push(v) }
+        }
+    }
+    out
+}
+fn fm_jsonl(text: str) -> RunData {
+    let d = RunData.new()
+    let st = LineState {}
+    let f = jsonl_feed(mut d, mut st, text, true)
+    assert f.status is .Done && f.consumed == text.len()
+    d
+}
+fn fm_csv(text: str) -> RunData {
+    let d = RunData.new()
+    let st = LineState {}
+    let f = csv_feed(mut d, mut st, text, true)
+    assert f.status is .Done && f.consumed == text.len()
+    d
+}
+fn fm_same(a: RunData, b: RunData) -> bool {
+    if fm_tags(a) != fm_tags(b) || a.stats != b.stats { return false }
+    for i in 0..a.series.len() {
+        if a.series[i].len() != b.series[i].len() { return false }
+        for k in 0..a.series[i].len() {
+            if a.series[i].step(k) != b.series[i].step(k) || a.series[i].wall(k) != b.series[i].wall(k) { return false }
+            if std.f32.to_bits(a.series[i].vals[k]) != std.f32.to_bits(b.series[i].vals[k]) { return false }
+        }
+    }
+    true
+}
+fn fm_feed(csv_file: bool, mut d: RunData, mut st: LineState, buf: [u8], eof: bool) -> Feed {
+    if csv_file { csv_feed(mut d, mut st, buf, eof) } else { jsonl_feed(mut d, mut st, buf, eof) }
+}
+/// Feeds `text` in two pieces, split at every byte and re-fed from `consumed`, and compares with one whole feed.
+fn fm_check_splits(csv_file: bool, text: str) {
+    let b: [u8] = text
+    let whole = RunData.new()
+    let ws = LineState {}
+    assert fm_feed(csv_file, mut whole, mut ws, b, true).status is .Done
+    for cut in 0..b.len() + 1 {
+        let d = RunData.new()
+        let st = LineState {}
+        let f = fm_feed(csv_file, mut d, mut st, b[0..cut], false)
+        assert f.consumed <= cut
+        assert (f.status is .Done) == (f.consumed == cut)
+        let g = fm_feed(csv_file, mut d, mut st, b[f.consumed..b.len()], true)
+        assert g.status is .Done && f.consumed + g.consumed == b.len()
+        assert fm_same(whole, d) && st.line == ws.line
+    }
+}
+
+test "fm_ classify names and paths" {
+    assert classify("events.out.tfevents.1700000000.host.1.0") == .Some(.TfEvents)
+    assert classify("a/b/wandb-history.jsonl") == .Some(.Jsonl)
+    assert classify("metrics.csv") == .Some(.Csv)
+    assert classify("checkpoint-10/trainer_state.json") == .Some(.TrainerState)
+    assert classify("config.yaml") == .Some(.ConfigYaml) && classify("hparams.yaml") == .Some(.ConfigYaml)
+    assert classify("hparams.json") == .Some(.HparamsJson)
+    for no in ["config.json", "other.yaml", "metrics.csv.bak", "tfevents/notes.txt", "my_trainer_state.json", ""] { assert classify(no) is .None }
+}
+
+test "fm_ jsonl from wandb" {
+    let d = fm_jsonl("{\"_step\": 7, \"_timestamp\": 1700000000.5, \"_runtime\": 3, \"step\": 99, \"loss\": 0.5, \"note\": \"hi\"}\n")
+    assert fm_points(d, "loss") == "7:0.5@1700000000.5"
+    assert fm_tags(d) == "_runtime,step,loss"
+    assert fm_points(d, "step") == "7:99@1700000000.5"
+    assert d.stats.records == 1 && d.stats.scalars == 3 && d.stats.skipped_non_scalar == 1 && d.stats.bad_lines == 0
+}
+test "fm_ jsonl from trl keeps epoch as a tag" {
+    let d = fm_jsonl("{\"loss\": 2.5, \"epoch\": 0.25, \"step\": 10}\n{\"loss\": 1.5, \"epoch\": 0.5, \"step\": 20}\n")
+    assert fm_points(d, "loss") == "10:2.5@0 20:1.5@0"
+    assert fm_points(d, "epoch") == "10:0.25@0 20:0.5@0"
+    assert fm_tags(d) == "loss,epoch"
+}
+test "fm_ jsonl without a step uses the line number" {
+    let d = fm_jsonl("{\"a\":1}\n\n{\"a\":2}\nbroken\n{\"a\":3}\n")
+    assert fm_points(d, "a") == "0:1@0 2:2@0 4:3@0"
+    assert d.stats.bad_lines == 1 && d.stats.records == 3
+}
+test "fm_ step and wall key priority" {
+    let keys: Vec<str> = ["_step", "step", "global_step", "iteration", "iter", "epoch"]
+    // Written lowest priority first, so the order in the file cannot be what decides.
+    for top in 0..keys.len() {
+        let line = "{\"v\":1"
+        let k = keys.len()
+        while k > top { k -= 1; line.push(",\"${keys[k]}\":${k + 10}") }
+        line.push("}")
+        let d = fm_jsonl(line)
+        assert fm_points(d, "v") == "${top + 10}:1@0"
+        assert d.tags.len() == keys.len() - top && fm_series(d, keys[top]) is .None
+    }
+    assert fm_points(fm_jsonl("{\"time\":3,\"timestamp\":2,\"_timestamp\":1,\"v\":1}"), "v") == "0:1@1"
+    assert fm_points(fm_jsonl("{\"time\":3,\"timestamp\":2,\"v\":1}"), "v") == "0:1@2"
+    assert fm_points(fm_jsonl("{\"time\":3,\"v\":1}"), "v") == "0:1@3"
+    // A key that holds no usable number does not count, and a nested one never does.
+    assert fm_points(fm_jsonl("{\"_step\":null,\"step\":4,\"v\":1}"), "v") == "4:1@0"
+    assert fm_points(fm_jsonl("{\"_step\":NaN,\"iter\":5,\"v\":1}"), "v") == "5:1@0"
+    assert fm_points(fm_jsonl("{\"x\":{\"step\":4},\"v\":1}"), "v") == "0:1@0"
+}
+test "fm_ large steps are exact" {
+    assert fm_points(fm_jsonl("{\"step\":9007199254740993,\"v\":1}"), "v") == "9007199254740993:1@0"
+    assert fm_points(fm_jsonl("{\"step\":1e3,\"v\":1}"), "v") == "1000:1@0"
+    assert fm_points(fm_jsonl("{\"step\":1e300,\"v\":1}"), "v") == "0:1@0"
+}
+test "fm_ jsonl bare nan and infinity" {
+    let d = fm_jsonl("{\"a\": NaN, \"b\": Infinity, \"c\": -Infinity, \"d\": -0.0}\n")
+    assert d.stats.bad_lines == 0 && d.stats.scalars == 4
+    assert std.f32.is_nan(d.series[0].vals[0])
+    assert std.f32.to_bits(d.series[1].vals[0]) == 0x7f800000u32
+    assert std.f32.to_bits(d.series[2].vals[0]) == 0xff800000u32
+    assert std.f32.to_bits(d.series[3].vals[0]) == 0x80000000u32
+    for bad in ["{\"a\":nan}", "{\"a\":NaNs}", "{\"a\":+Infinity}", "{\"a\":Inf}", "{\"a\":-NaN}"] { assert fm_jsonl(bad).stats.bad_lines == 1 }
+}
+test "fm_ jsonl nested objects join with a slash" {
+    let d = fm_jsonl("{\"train\": {\"loss\": 1, \"acc\": {\"top1\": 2}, \"e\": {}}, \"lr\": 3, \"l\": [1, {\"q\": 2}], \"t\": true, \"n\": null, \"s\": \"x\"}")
+    assert fm_tags(d) == "train/loss,train/acc/top1,lr"
+    assert fm_points(d, "train/acc/top1") == "0:2@0" && d.stats.skipped_non_scalar == 4
+}
+test "fm_ jsonl broken middle line leaves no points" {
+    let d = fm_jsonl("{\"step\":1,\"a\":1}\n{\"step\":2,\"a\":2,\"b\":\n{\"step\":3,\"a\":3}\n")
+    assert fm_points(d, "a") == "1:1@0 3:3@0" && fm_tags(d) == "a"
+    assert d.stats.bad_lines == 1 && d.stats.records == 2 && d.stats.scalars == 2
+}
+test "fm_ jsonl refuses invalid json" {
+    for bad in [
+        "{", "{}}", "{\"a\":1,}", "{\"a\" 1}", "{\"a\":01}", "{\"a\":1.}", "{\"a\":.5}", "{\"a\":1e}", "{\"a\":-}", "{\"a\":0x1}", "{a:1}",
+        "[1]", "3", "{\"a\":1} x", "{\"a\":\"\\q\"}", "{\"a\":\"\\u12g4\"}", "{\"a\":\"b}", "{\"a\":[1,]}", "{\"a\":[1 2]}", "{\"a\":tru}", "{\"a\":\"\t\"}", "{,}", "{\"a\":[}",
+    ] {
+        let d = fm_jsonl(bad)
+        assert d.stats.bad_lines == 1 && d.stats.records == 0 && d.tags.is_empty()
+    }
+}
+test "fm_ hostile nesting is a bad line" {
+    for open in ["{\"a\":", "["] {
+        let s = "{\"x\":1,\"k\":"
+        for _ in 0..100000u64 { s.push(open) }
+        let d = fm_jsonl(s)
+        assert d.stats.bad_lines == 1 && d.tags.is_empty()
+    }
+}
+test "fm_ jsonl tail waits for eof" {
+    let text = "{\"a\":1}\n{\"a\":2}"
+    let b: [u8] = text
+    let d = RunData.new()
+    let st = LineState {}
+    let f = jsonl_feed(mut d, mut st, b, false)
+    assert f.status is .NeedMore && f.consumed == 8 && fm_points(d, "a") == "0:1@0"
+    let again = jsonl_feed(mut d, mut st, b[8..b.len()], false)
+    assert again.status is .NeedMore && again.consumed == 0 && d.stats.scalars == 1
+    let g = jsonl_feed(mut d, mut st, b[8..b.len()], true)
+    assert g.status is .Done && g.consumed == 7 && fm_points(d, "a") == "0:1@0 1:2@0"
+    let none: [u8] = ""
+    assert jsonl_feed(mut d, mut st, none, true) == Feed { consumed: 0, status: .Done } && d.stats.records == 2
+}
+test "fm_ crlf and byte order mark" {
+    let j = fm_jsonl("\u{feff}{\"a\":1}\r\n\r\n{\"a\":2}\r\n")
+    assert fm_points(j, "a") == "0:1@0 2:2@0" && j.stats.bad_lines == 0
+    let c = fm_csv("\u{feff}step,a\r\n1,2\r\n3,4\r\n")
+    assert fm_points(c, "a") == "1:2@0 3:4@0" && fm_tags(c) == "a" && c.stats.bad_lines == 0
+}
+test "fm_ exponents" {
+    let d = fm_jsonl("{\"lr\":1e-6,\"n\":1E+5}\n")
+    assert std.f32.to_bits(d.series[0].vals[0]) == std.f32.to_bits(0.000001) && fm_points(d, "n") == "0:100000@0"
+    let c = fm_csv("lr,n\n1e-6,1E+5\n")
+    assert std.f32.to_bits(c.series[0].vals[0]) == std.f32.to_bits(0.000001) && fm_points(c, "n") == "0:100000@0"
+}
+test "fm_ utf8 and escaped tags" {
+    let d = fm_jsonl("{\"损失/é\":1,\"\\u635f\\u5931\":2,\"a\\\"b\\/c\":3,\"\\ud83d\\ude00\":4}\n")
+    assert fm_tags(d) == "损失/é,损失,a\"b/c,😀"
+    assert fm_tags(fm_csv("损失,é\n1,2\n")) == "损失,é"
+}
+
+test "fm_ csv from lightning with empty cells" {
+    let d = fm_csv("epoch,step,train_loss,val_loss\n0,9,0.5,\n0,9,,0.25\n1,19,0.125,\n")
+    assert fm_points(d, "train_loss") == "9:0.5@0 19:0.125@0" && fm_points(d, "val_loss") == "9:0.25@0"
+    assert fm_points(d, "epoch") == "9:0@0 9:0@0 19:1@0"
+    assert d.stats.records == 3 && d.stats.bad_lines == 0 && d.stats.skipped_non_scalar == 0
+}
+test "fm_ csv quoted cells and header" {
+    let d = fm_csv("step,note,\"loss, \"\"raw\"\"\",\"q\"\n1,\"a, b\",0.5,\"2\"\n2,\"line\nbreak\",1.5,3\n")
+    assert fm_points(d, "loss, \"raw\"") == "1:0.5@0 2:1.5@0" && fm_points(d, "q") == "1:2@0 2:3@0"
+    assert d.stats.skipped_non_scalar == 2 && d.stats.bad_lines == 0 && fm_series(d, "note") is .None
+}
+test "fm_ csv without a step counts data rows and reads wall time" {
+    assert fm_points(fm_csv("a,timestamp\n5, 100.5\n6,101.5"), "a") == "0:5@100.5 1:6@101.5"
+    let d = fm_csv("a\nnan\ninf\n-inf\n")
+    assert std.f32.is_nan(d.series[0].vals[0]) && d.series[0].vals[1] > 3.4e38 && d.series[0].vals[2] < -3.4e38
+}
+test "fm_ csv broken rows do not swallow their neighbors" {
+    let d = fm_csv("step,a\n1,1\n2\n3,3,3\n4,4\n5,\"5\n6,6\n7,\"7\"\n8,\"8\n9,9\n")
+    assert fm_points(d, "a") == "1:1@0 4:4@0 6:6@0 7:7@0 9:9@0" && d.stats.bad_lines == 4 && d.stats.records == 5
+}
+test "fm_ csv tail waits for eof" {
+    let text = "step,a\n1,1\n2,22"
+    let b: [u8] = text
+    let d = RunData.new()
+    let st = LineState {}
+    let f = csv_feed(mut d, mut st, b, false)
+    assert f.status is .NeedMore && f.consumed == 11 && fm_points(d, "a") == "1:1@0"
+    let g = csv_feed(mut d, mut st, b[11..b.len()], true)
+    assert g.status is .Done && g.consumed == 4 && fm_points(d, "a") == "1:1@0 2:22@0"
+}
+test "fm_ csv unreadable header is corrupt" {
+    let d = RunData.new()
+    let st = LineState {}
+    let text: [u8] = "\"step,a\n1,2\n"
+    assert csv_feed(mut d, mut st, text, false).status is .NeedMore
+    assert csv_feed(mut d, mut st, text, true) == Feed { consumed: 0, status: .Corrupt } && d.tags.is_empty()
+}
+
+test "fm_ a chunk split at every byte changes nothing" {
+    fm_check_splits(false, "{\"step\":1,\"a\\n\":1.5e-3,\"é\":NaN}\r\n{\"step\":2,\"a\\n\":-2,\"o\":{\"p\":3}}\n")
+    fm_check_splits(false, "{\"a\":1}\n{\"a\":2")
+    fm_check_splits(true, "step,\"a, é\"\r\n1,\"2.5\"\r\n")
+    fm_check_splits(true, "\u{feff}a,b\r\n1,\"x\ny\"\r\n\r\n3\r\n4,5")
+}
+
+test "fm_ trainer state train and eval rows" {
+    let d = RunData.new()
+    assert trainer_state_load(mut d, r#"{
+  "best_metric": null, "epoch": 2.0, "global_step": 20,
+  "log_history": [
+    {"epoch": 1.0, "grad_norm": NaN, "learning_rate": 5e-05, "loss": 1.5, "step": 10},
+    {"epoch": 1.0, "eval_loss": 1.25, "step": 10},
+    {"epoch": 2.0, "loss": 0.5, "step": 20}
+  ],
+  "stateful_callbacks": {"x": [1, {"y": "z"}]}
+}
+"#)
+    assert fm_points(d, "loss") == "10:1.5@0 20:0.5@0" && fm_points(d, "eval_loss") == "10:1.25@0"
+    assert fm_points(d, "epoch") == "10:1@0 10:1@0 20:2@0"
+    assert fm_tags(d) == "epoch,grad_norm,learning_rate,loss,eval_loss" && d.stats.records == 3 && d.stats.bad_lines == 0
+}
+test "fm_ trainer state refuses half a file" {
+    let text: [u8] = "{\"log_history\": [{\"loss\": 1, \"step\": 1}, 7, {\"loss\": 2, \"step\": 2}], \"z\": 1}"
+    for cut in 0..text.len() {
+        let d = RunData.new()
+        assert !trainer_state_load(mut d, text[0..cut]) && d.stats == ParseStats {}
+    }
+    let d = RunData.new()
+    assert trainer_state_load(mut d, text) && fm_points(d, "loss") == "1:1@0 2:2@0" && d.stats.bad_lines == 1
+    for bad in ["{}", "[]", "{\"log_history\": 3}", "{\"log_history\": []} x"] { assert !trainer_state_load(mut d, bad) }
+    assert trainer_state_load(mut d, "{\"log_history\": []}") && d.stats.records == 2
+}
+
+test "fm_ hparams json" {
+    let d = RunData.new()
+    assert hparams_json_load(mut d, "{\"lr\": 1e-6, \"opt\": {\"name\": \"ad\\u0061m\", \"betas\": [0.9, 0.999]}, \"amp\": true, \"seed\": null, \"off\": false}\n")
+    assert fm_params(d) == "lr=num 1e-6; opt/name=text adam; opt/betas=text [0.9, 0.999]; amp=flag true; seed=null; off=flag false"
+    for bad in ["{\"lr\": 5", "[1]", "{\"lr\": 5} {}", "", "{\"lr\": 5, \"x\": }"] { assert !hparams_json_load(mut d, bad) }
+    assert d.hparams.len() == 6 && d.hparams[0].val == HVal.Num { v: 0.000001 }
+}
+test "fm_ wandb yaml unwraps desc and value" {
+    let d = RunData.new()
+    assert config_yaml_load(mut d, "wandb_version: 1\n\n_wandb:\n  desc: null\n  value:\n    python_version: 3.11\nlr:\n  desc: null\n  value: 1e-6\nopt:\n  value:\n    name: adam\n    value: 3\n    betas:\n    - 0.9\n    - 0.999\namp:\n  desc: mixed\n  value: true\nseed:\n  desc: null\n  value: null\n")
+    assert fm_params(d) == "wandb_version=num 1; lr=num 1e-6; opt.name=text adam; opt.value=num 3; opt.betas=text [0.9, 0.999]; amp=flag true; seed=null"
+}
+test "fm_ plain yaml joins with a dot" {
+    let d = RunData.new()
+    assert config_yaml_load(mut d, "a:\n  b:\n    c: 1E+5\nq: \"5\"\nm:\n  value: 1\n  other: 2\nz: &p [1, {k: v}]\ny: *p\n")
+    assert fm_params(d) == "a.b.c=num 100000; q=text 5; m.value=num 1; m.other=num 2; z=text [1, {k: v}]; y=text [1, {k: v}]"
+}
+test "fm_ yaml refusals change nothing" {
+    let d = RunData.new()
+    for bad in ["a: 1\nb: [1, 2", "- 1\n- 2\n", "a: 1\nb: *nope\n", "a: 1\nb: &x [*x]\n"] { assert !config_yaml_load(mut d, bad) }
+    assert d.hparams.is_empty()
+    assert config_yaml_load(mut d, "") && config_yaml_load(mut d, "{}\n") && d.hparams.is_empty()
+}
