@@ -1,0 +1,423 @@
+namespace tb_core
+
+/// 77 bytes: a version record, then tag `l`, step 0, value 0.0, wall 1000.0.
+const TF_GOLDEN: str = "1800000000000000a37f4b22090000000000408f401a0d627261696e2e4576656e743a3273ae6b561500000000000000d6ab6b2b090000000000408f402a0a0a080a016c1500000000fc3efd9f"
+/// Written by PyTorch's `hparams({"lr": 0.001, "opt": "adam", "amp": True}, {"loss": 1})`: version, experiment, session start, session end.
+/// PyTorch stores a Python bool as a number.
+const TF_TORCH_HPARAMS: str = "1800000000000000a37f4b22090000000000408f401a0d627261696e2e4576656e743a3273ae6b565800000000000000a28b2f8c090000000000408f402a4d0a4b0a145f68706172616d735f2f6578706572696d656e744a330a310a0768706172616d731226122422060a026c72200322070a036f7074200122070a03616d7020032a080a0612046c6f7373c91659e46e00000000000000c4bf3364090000000000408f402a630a610a1c5f68706172616d735f2f73657373696f6e5f73746172745f696e666f4a410a3f0a0768706172616d7312341a320a0f0a026c72120911fca9f1d24d62503f0a0d0a036f707412061a046164616d0a100a03616d70120911000000000000f03f3b7030a33c00000000000000c8b7a352090000000000408f402a310a2f0a1a5f68706172616d735f2f73657373696f6e5f656e645f696e666f4a110a0f0a0768706172616d731204220208015783e50e"
+/// Written by TensorBoard's `scalar_pb` and `histogram_pb`: scalar `loss` twice, histogram `h` twice, metadata only on the first of each.
+const TF_TB_V2: str = "1800000000000000a37f4b22090000000000408f401a0d627261696e2e4576656e743a3273ae6b562e00000000000000c5cb57fa090000000000488f4010012a210a1f0a046c6f7373420a080112002a040000003f4a0b0a090a077363616c6172730f82c4082100000000000000017becf6090000000000508f4010022a140a120a046c6f7373420a080112002a040000803e4936db75620000000000000079fd606f090000000000508f4010022a550a530a0168423e0802120812020802120208032230000000000000f03f0000000000000040000000000000f03f0000000000000040000000000000084000000000000000404a0e0a0c0a0a686973746f6772616d73c5a34ed8520000000000000025eb07b7090000000000588f4010032a450a430a0168423e0802120812020802120208032230000000000000f03f0000000000000040000000000000f03f000000000000004000000000000008400000000000000040f1b7ab9f"
+
+fn tf_hex(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let hi: u8 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let v: u8 = if c <= '9' { c - '0' } else { c - 'a' + 10 }
+        if i % 2 == 0 { hi = v } else { out.push(hi * 16 + v) }
+    }
+    out
+}
+
+/// Protobuf writer. Length field number `bad` (in writing order) gets the length `huge`; `count` numbers them.
+struct tf_Pb { count: u64 = 0, bad: u64 = 18446744073709551615, huge: u64 = 0 }
+fn tf_put(mut out: Vec<u8>, bytes: [u8]) { for x in bytes { out.push(x) } }
+fn tf_put_varint(mut out: Vec<u8>, x: u64) {
+    let v = x
+    while v >= 128 { out.push(((v & 127) | 128).to_u8()); v = v >> 7 }
+    out.push(v.to_u8())
+}
+fn tf_put_le(mut out: Vec<u8>, x: u64, n: u64) { for i in 0..n { out.push(((x >> (8 * i)) & 255).to_u8()) } }
+fn tf_cat(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in parts { tf_put(mut out, p) }
+    out
+}
+fn tf_msg(mut pb: tf_Pb, field: u64, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    tf_put_varint(mut out, field * 8 + 2)
+    tf_put_varint(mut out, if pb.count == pb.bad { pb.huge } else { body.len() })
+    pb.count += 1
+    tf_put(mut out, body)
+    out
+}
+fn tf_int(field: u64, x: u64) -> Vec<u8> { let out: Vec<u8> = []; tf_put_varint(mut out, field * 8); tf_put_varint(mut out, x); out }
+fn tf_fix64(field: u64, bits: u64) -> Vec<u8> { let out: Vec<u8> = []; tf_put_varint(mut out, field * 8 + 1); tf_put_le(mut out, bits, 8); out }
+fn tf_fix32(field: u64, bits: u64) -> Vec<u8> { let out: Vec<u8> = []; tf_put_varint(mut out, field * 8 + 5); tf_put_le(mut out, bits, 4); out }
+fn tf_raw(x: u64, n: u64) -> Vec<u8> { let out: Vec<u8> = []; tf_put_le(mut out, x, n); out }
+fn tf_packed(xs: Vec<u64>) -> Vec<u8> { let out: Vec<u8> = []; for x in xs { tf_put_varint(mut out, x) }; out }
+
+fn tf_frame(payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    tf_put_le(mut out, payload.len(), 8)
+    let c = tf_mask(std.hash.crc32c(out))
+    tf_put_le(mut out, c.to_u64(), 4)
+    tf_put(mut out, payload)
+    tf_put_le(mut out, tf_mask(std.hash.crc32c(payload)).to_u64(), 4)
+    out
+}
+fn tf_text(field: u64, s: str) -> Vec<u8> { let pb = tf_Pb {}; tf_msg(mut pb, field, std.bytes.of_str(s)) }
+fn tf_sub(field: u64, body: [u8]) -> Vec<u8> { let pb = tf_Pb {}; tf_msg(mut pb, field, body) }
+fn tf_simple(tag: str, bits: u64) -> Vec<u8> { tf_sub(1, tf_cat([tf_text(1, tag), tf_fix32(2, bits)])) }
+fn tf_meta(plugin: str) -> Vec<u8> { tf_sub(9, tf_sub(1, tf_text(1, plugin))) }
+/// A framed event at wall time `1000 + step` with the given body of a `Summary`.
+fn tf_event_rec(step: i64, summary: [u8]) -> Vec<u8> {
+    tf_frame(tf_cat([tf_fix64(1, std.f64.to_bits(1000.0 + step.to_f64())), tf_int(2, step.to_u64()), tf_sub(5, summary)]))
+}
+fn tf_version_rec(text: str) -> Vec<u8> { tf_frame(tf_cat([tf_fix64(1, std.f64.to_bits(1000.0)), tf_text(3, text)])) }
+fn tf_f(x: f32) -> u64 { std.f32.to_bits(x).to_u64() }
+fn tf_point(tag: str, step: i64, x: f32) -> Vec<u8> { tf_event_rec(step, tf_simple(tag, tf_f(x))) }
+
+fn tf_steps(d: RunData, tag: str) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for t in 0..d.tags.len() {
+        if d.tags[t].view_of() == std.bytes.of_str(tag).view_of() { for i in 0..d.series[t].len() { out.push(d.series[t].step(i)) } }
+    }
+    out
+}
+fn tf_same(a: RunData, b: RunData) -> bool {
+    if a.tags != b.tags || a.tf_plugin != b.tf_plugin || a.stats != b.stats { return false }
+    if a.tf_version != b.tf_version || a.tf_recent_step != b.tf_recent_step || a.hparams.len() != b.hparams.len() { return false }
+    for i in 0..a.hparams.len() { if a.hparams[i].key != b.hparams[i].key || a.hparams[i].val != b.hparams[i].val { return false } }
+    for t in 0..a.series.len() {
+        if a.series[t].len() != b.series[t].len() { return false }
+        for i in 0..a.series[t].len() {
+            if a.series[t].step(i) != b.series[t].step(i) || std.f64.to_bits(a.series[t].wall(i)) != std.f64.to_bits(b.series[t].wall(i)) { return false }
+            if std.f32.to_bits(a.series[t].vals[i]) != std.f32.to_bits(b.series[t].vals[i]) { return false }
+        }
+    }
+    true
+}
+/// Parses a whole file that must be fully used.
+fn tf_load(buf: [u8]) -> RunData {
+    let d = RunData.new()
+    assert tfevents_feed(mut d, buf, .Verify) == Feed { consumed: buf.len(), status: .Done }
+    d
+}
+
+test "tf_mask matches the golden file's first length" {
+    let g = tf_hex(TF_GOLDEN)
+    assert tf_mask(std.hash.crc32c(g.view_of()[0..8])) == 0x224b7fa3u32
+}
+
+test "tf_golden file gives its one point" {
+    let g = tf_hex(TF_GOLDEN)
+    assert g.len() == 77
+    let d = tf_load(g)
+    assert d.tags.len() == 1 && d.tags[0].view_of() == b"l"[..]
+    assert d.series[0].len() == 1 && d.series[0].step(0) == 0 && d.series[0].wall(0) == 1000.0
+    assert std.f32.to_bits(d.series[0].vals[0]) == 0
+    assert d.tf_version == 2.0 && d.stats == ParseStats { records: 2, scalars: 1 }
+}
+
+test "tf_split at every byte gives the same run" {
+    for hex in [TF_GOLDEN, TF_TORCH_HPARAMS, TF_TB_V2] {
+        let g = tf_hex(hex)
+        let whole = tf_load(g)
+        for cut in 0..=g.len() {
+            let d = RunData.new()
+            let a = tfevents_feed(mut d, g.view_of()[0..cut], .Verify)
+            assert a.consumed <= cut && (a.status == .Done) == (a.consumed == cut) && a.status != .Corrupt
+            let b = tfevents_feed(mut d, g.view_of()[a.consumed..g.len()], .Verify)
+            assert b == Feed { consumed: g.len() - a.consumed, status: .Done }
+            assert tf_same(d, whole)
+        }
+    }
+}
+
+test "tf_crc: a flipped byte stops at its record" {
+    let g = tf_hex(TF_GOLDEN)
+    for at in 0..g.len() {
+        let bad = g.clone()
+        bad[at] = bad[at] ^ 1
+        let start: u64 = if at < 40 { 0 } else { 40 }
+        let off = at - start
+        for crc in [Crc.Verify, Crc.Skip] {
+            // Bytes 0 to 11 are the length and its CRC, checked in both modes. The rest only matters to `Verify`.
+            if off >= 12 && crc == .Skip { continue }
+            let d = RunData.new()
+            assert tfevents_feed(mut d, bad, crc) == Feed { consumed: start, status: .Corrupt }
+            assert d.stats.records == (if start == 0 { 0u64 } else { 1u64 }) && d.tags.is_empty()
+        }
+    }
+    let bad = g.clone()
+    bad[76] = bad[76] ^ 1
+    let d = RunData.new()
+    assert tfevents_feed(mut d, bad, .Skip) == Feed { consumed: 77, status: .Done }
+    assert d.stats.scalars == 1
+}
+
+test "tf_length: huge lengths with a valid CRC wait for more and never trap" {
+    for len in [0xFFFFFFFFFFFFFFFFu64, 0xFFFFFFFFFFFFFFF0u64, 0x8000000000000000u64, 0x7FFFFFFFFFFFFFFFu64, 5, 4, 1] {
+        let b = tf_raw(len, 8)
+        let c = tf_mask(std.hash.crc32c(b))
+        tf_put_le(mut b, c.to_u64(), 4)
+        tf_put_le(mut b, 0, 4)
+        for crc in [Crc.Verify, Crc.Skip] {
+            let d = RunData.new()
+            assert tfevents_feed(mut d, b, crc) == Feed { consumed: 0, status: .NeedMore }
+        }
+    }
+    // The same length without a valid CRC is corrupt.
+    let raw = tf_cat([tf_raw(0xFFFFFFFFFFFFFFFFu64, 8), tf_raw(0, 8)])
+    let d = RunData.new()
+    assert tfevents_feed(mut d, raw, .Skip) == Feed { consumed: 0, status: .Corrupt }
+}
+
+/// An event that uses every message the scanner enters.
+fn tf_everything(mut pb: tf_Pb) -> Vec<u8> {
+    let dim = tf_cat([tf_int(1, 1), tf_msg(mut pb, 2, b"d")])
+    let shape = tf_msg(mut pb, 2, tf_msg(mut pb, 2, dim))
+    let packed = tf_cat([tf_int(1, 1), shape, tf_msg(mut pb, 5, tf_raw(tf_f(2.0), 4))])
+    let content = tf_cat([tf_int(1, 1), tf_msg(mut pb, 4, tf_raw(tf_f(3.0), 4))])
+    let scalars = tf_msg(mut pb, 9, tf_cat([tf_msg(mut pb, 1, tf_msg(mut pb, 1, b"scalars")), tf_msg(mut pb, 2, b"display")]))
+    let v1 = tf_msg(mut pb, 1, tf_cat([tf_msg(mut pb, 1, b"a"), tf_msg(mut pb, 8, packed), scalars]))
+    let v2 = tf_msg(mut pb, 1, tf_cat([tf_msg(mut pb, 1, b"b"), tf_msg(mut pb, 8, content)]))
+    let v3 = tf_msg(mut pb, 1, tf_cat([tf_msg(mut pb, 1, b"c"), tf_msg(mut pb, 5, b"histo")]))
+    let hv = tf_msg(mut pb, 2, tf_msg(mut pb, 3, b"adam"))
+    let entry = tf_msg(mut pb, 1, tf_cat([tf_msg(mut pb, 1, b"opt"), hv]))
+    let ssi = tf_msg(mut pb, 3, tf_cat([entry, tf_msg(mut pb, 4, b"group")]))
+    let plugin = tf_cat([tf_msg(mut pb, 1, b"hparams"), tf_msg(mut pb, 2, ssi)])
+    let v4 = tf_msg(mut pb, 1, tf_cat([tf_msg(mut pb, 1, b"_hparams_/session_start_info"), tf_msg(mut pb, 9, tf_msg(mut pb, 1, plugin))]))
+    let sum = tf_msg(mut pb, 5, tf_cat([v1, v2, v3, v4]))
+    let log = tf_msg(mut pb, 7, tf_cat([tf_int(1, 1), tf_msg(mut pb, 2, b"ckpt")]))
+    tf_cat([tf_fix64(1, 0), tf_int(2, 7), tf_msg(mut pb, 3, b"brain.Event:2"), sum, log, tf_msg(mut pb, 15, b"unknown")])
+}
+
+test "tf_payload: every huge inner length is corrupt and changes nothing" {
+    let pb = tf_Pb {}
+    let good = tf_load(tf_frame(tf_everything(mut pb)))
+    assert good.stats == ParseStats { records: 1, scalars: 2, skipped_non_scalar: 1 } && good.hparams.len() == 1
+    assert good.series[0].vals[0] == 2.0 && good.series[1].vals[0] == 3.0
+    let total = pb.count
+    assert total == 35
+    for bad in 0..total {
+        for huge in [0xFFFFFFFFFFFFFFFFu64, 0xFFFFFFFFFFFFFFF0u64, 0x7FFFFFFFFFFFFFFFu64, 0x100000000u64, 100000u64] {
+            let hostile = tf_Pb { bad, huge }
+            let file = tf_hex(TF_GOLDEN)
+            tf_put(mut file, tf_frame(tf_everything(mut hostile)))
+            for crc in [Crc.Verify, Crc.Skip] {
+                let d = RunData.new()
+                assert tfevents_feed(mut d, file, crc) == Feed { consumed: 77, status: .Corrupt }
+                assert tf_same(d, tf_load(tf_hex(TF_GOLDEN)))
+            }
+        }
+    }
+}
+
+test "tf_payload: damaged payloads never trap, and a corrupt one changes nothing" {
+    let pb = tf_Pb {}
+    let p = tf_everything(mut pb)
+    let empty = RunData.new()
+    let corrupt: u64 = 0
+    for n in 0..p.len() {
+        let d = RunData.new()
+        if tfevents_feed(mut d, tf_frame(p.view_of()[0..n]), .Verify).status == .Corrupt { corrupt += 1; assert tf_same(d, empty) }
+    }
+    for at in 0..p.len() {
+        for x in [0u8, 1, 3, 4, 127, 128, 255] {
+            let q = p.clone()
+            q[at] = x
+            let d = RunData.new()
+            if tfevents_feed(mut d, tf_frame(q), .Verify).status == .Corrupt { corrupt += 1; assert tf_same(d, empty) }
+        }
+    }
+    assert corrupt > 100
+}
+
+test "tf_payload: overlong varints, groups and field zero are corrupt" {
+    let long: Vec<u8> = [16u8, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 1]
+    for payload in [long, tf_int(0, 1), [11u8], [12u8], [16u8], [9u8, 0, 0], [45u8, 0]] {
+        let d = RunData.new()
+        assert tfevents_feed(mut d, tf_frame(payload), .Verify) == Feed { consumed: 0, status: .Corrupt }
+    }
+}
+
+/// Feeds one tensor under tag `t` with no metadata.
+fn tf_one_tensor(tensor: Vec<u8>) -> RunData {
+    tf_load(tf_event_rec(3, tf_sub(1, tf_cat([tf_text(1, "t"), tf_sub(8, tensor)]))))
+}
+fn tf_reads(tensor: Vec<u8>, want: f32) -> bool {
+    let d = tf_one_tensor(tensor)
+    d.stats == ParseStats { records: 1, scalars: 1 } && d.series[0].step(0) == 3 && std.f32.to_bits(d.series[0].vals[0]) == std.f32.to_bits(want)
+}
+fn tf_skips(tensor: Vec<u8>) -> bool {
+    let d = tf_one_tensor(tensor)
+    d.stats == ParseStats { records: 1, skipped_non_scalar: 1 } && d.tags.is_empty()
+}
+
+test "tf_tensor: every dtype, packed, unpacked and as tensor_content" {
+    let f = tf_f(1.5)
+    assert tf_reads(tf_cat([tf_int(1, 1), tf_fix32(5, f)]), 1.5)
+    assert tf_reads(tf_cat([tf_int(1, 1), tf_sub(5, tf_raw(f, 4))]), 1.5)
+    assert tf_reads(tf_cat([tf_int(1, 1), tf_sub(4, tf_raw(f, 4))]), 1.5)
+    let g = std.f64.to_bits(0.1)
+    assert tf_reads(tf_cat([tf_int(1, 2), tf_fix64(6, g)]), 0.1)
+    assert tf_reads(tf_cat([tf_int(1, 2), tf_sub(6, tf_raw(g, 8))]), 0.1)
+    assert tf_reads(tf_cat([tf_int(1, 2), tf_sub(4, tf_raw(g, 8))]), 0.1)
+    // Protobuf writes a negative int32 as a ten-byte varint.
+    let i = (-7i64).to_u64()
+    assert tf_reads(tf_cat([tf_int(1, 3), tf_int(7, i)]), -7.0)
+    assert tf_reads(tf_cat([tf_int(1, 3), tf_sub(7, tf_packed([i]))]), -7.0)
+    assert tf_reads(tf_cat([tf_int(1, 3), tf_sub(4, tf_raw(i, 4))]), -7.0)
+    let j = (-5000000000i64).to_u64()
+    assert tf_reads(tf_cat([tf_int(1, 9), tf_int(10, j)]), -5000000000.0)
+    assert tf_reads(tf_cat([tf_int(1, 9), tf_sub(10, tf_packed([j]))]), -5000000000.0)
+    assert tf_reads(tf_cat([tf_int(1, 9), tf_sub(4, tf_raw(j, 8))]), -5000000000.0)
+    // 0xC100 is -2.5 as a half.
+    assert tf_reads(tf_cat([tf_int(1, 19), tf_int(13, 0xC100)]), -2.5)
+    assert tf_reads(tf_cat([tf_int(1, 19), tf_sub(13, tf_packed([0xC100]))]), -2.5)
+    assert tf_reads(tf_cat([tf_int(1, 19), tf_sub(4, tf_raw(0xC100, 2))]), -2.5)
+}
+
+test "tf_tensor: content wins, order is free, and only one number counts" {
+    let f = tf_fix32(5, tf_f(1.0))
+    let content = tf_sub(4, tf_raw(tf_f(9.0), 4))
+    assert tf_reads(tf_cat([f.clone(), content, tf_int(1, 1)]), 9.0)
+    assert tf_reads(tf_cat([f.clone(), tf_int(1, 1)]), 1.0)
+    assert tf_reads(tf_cat([tf_int(1, 1), f.clone(), tf_sub(4, [])]), 1.0)
+    // Shapes [] and [1, 1] are one number. Shape [3] repeats one stored value three times.
+    assert tf_reads(tf_cat([tf_int(1, 1), tf_sub(2, []), f.clone()]), 1.0)
+    let d1 = tf_sub(2, tf_int(1, 1))
+    assert tf_reads(tf_cat([tf_int(1, 1), tf_sub(2, tf_cat([d1.clone(), d1.clone()])), f.clone()]), 1.0)
+    assert tf_skips(tf_cat([tf_int(1, 1), tf_sub(2, tf_sub(2, tf_int(1, 3))), f.clone()]))
+    assert tf_skips(tf_cat([tf_int(1, 1), f.clone(), f.clone()]))
+    assert tf_skips(tf_cat([tf_int(1, 1), tf_sub(5, tf_raw(0, 8))]))
+    assert tf_skips(tf_cat([tf_int(1, 3), tf_sub(7, tf_packed([1, 2]))]))
+    assert tf_skips(tf_cat([tf_int(1, 1), tf_sub(4, tf_raw(0, 8))]))
+    assert tf_skips(tf_int(1, 1))
+    // String (7), bfloat16 (14) and a missing dtype are not decoded.
+    assert tf_skips(tf_cat([tf_int(1, 7), tf_text(8, "x")]))
+    assert tf_skips(tf_cat([tf_int(1, 14), tf_int(13, 0x3F80)]))
+    assert tf_skips(f)
+    // A packed float list of six bytes is malformed.
+    let d = RunData.new()
+    let bad = tf_event_rec(0, tf_sub(1, tf_sub(8, tf_cat([tf_int(1, 1), tf_sub(5, tf_raw(0, 6))]))))
+    assert tfevents_feed(mut d, bad, .Verify).status == .Corrupt
+}
+
+test "tf_metadata: a real TensorBoard file keeps scalars and counts histograms" {
+    let d = tf_load(tf_hex(TF_TB_V2))
+    assert d.tags.len() == 2 && d.tags[0].view_of() == b"loss"[..] && d.tags[1].view_of() == b"h"[..]
+    assert d.series[0].vals == [0.5f32, 0.25] && tf_steps(d, "loss") == [1i64, 2] && d.series[1].len() == 0
+    assert d.tf_plugin == [1u8, 2] && d.stats == ParseStats { records: 5, scalars: 2, skipped_non_scalar: 2 }
+}
+
+test "tf_metadata: the first plugin wins and is remembered" {
+    let one = tf_sub(8, tf_cat([tf_int(1, 1), tf_fix32(5, tf_f(4.0))]))
+    let named = tf_sub(1, tf_cat([tf_text(1, "h"), one.clone(), tf_meta("histograms")]))
+    let bare = tf_sub(1, tf_cat([tf_text(1, "h"), one.clone()]))
+    let later = tf_sub(1, tf_cat([tf_meta("scalars"), one.clone(), tf_text(1, "h")]))
+    let d = tf_load(tf_cat([tf_event_rec(0, named), tf_event_rec(1, bare), tf_event_rec(2, later)]))
+    assert d.series[0].len() == 0 && d.tf_plugin == [2u8] && d.stats.skipped_non_scalar == 3
+    // `simple_value` is always a scalar. The old histogram message is counted.
+    let old = tf_sub(1, tf_cat([tf_text(1, "old"), tf_sub(5, tf_fix64(1, 0))]))
+    let e = tf_load(tf_event_rec(0, tf_cat([tf_simple("x", tf_f(1.0)), old, tf_simple("y", tf_f(2.0))])))
+    assert e.tags.len() == 2 && e.stats == ParseStats { records: 1, scalars: 2, skipped_non_scalar: 1 }
+}
+
+test "tf_event: fields in any order and a missing step" {
+    let body = tf_sub(5, tf_sub(1, tf_cat([tf_fix32(2, 0), tf_text(1, "a")])))
+    let wall = tf_fix64(1, std.f64.to_bits(12.5))
+    // Without a version, step 0 after step 9 is a restart.
+    let d = tf_load(tf_cat([tf_frame(tf_cat([body.clone(), tf_int(2, 9), wall.clone()])), tf_frame(tf_cat([body.clone(), wall.clone()]))]))
+    assert tf_steps(d, "a") == [0i64] && d.stats.purged == 1
+    let v2 = tf_load(tf_cat([tf_version_rec("brain.Event:2"), tf_frame(tf_cat([body.clone(), tf_int(2, 9), wall.clone()])), tf_frame(tf_cat([body.clone(), wall.clone()])), tf_event_rec(-4, tf_simple("a", 0))]))
+    assert tf_steps(v2, "a") == [9i64, 0, -4] && v2.series[0].wall(0) == 12.5
+}
+
+test "tf_restart: version 2 without START keeps out-of-order steps" {
+    let d = tf_load(tf_cat([tf_version_rec("brain.Event:2"), tf_point("a", 1, 1.0), tf_point("a", 5, 1.0), tf_point("a", 3, 1.0)]))
+    assert tf_steps(d, "a") == [1i64, 5, 3] && !d.series[0].steps_sorted && d.stats.purged == 0
+}
+
+fn tf_log_rec(step: i64, status: u64) -> Vec<u8> { tf_frame(tf_cat([tf_sub(7, tf_int(1, status)), tf_int(2, step.to_u64())])) }
+
+test "tf_restart: version 2 START purges every tag" {
+    let points = tf_cat([tf_version_rec("brain.Event:2"), tf_point("a", 1, 1.0), tf_point("b", 2, 1.0), tf_point("a", 3, 1.0), tf_point("b", 4, 1.0)])
+    let d = tf_load(tf_cat([points.clone(), tf_log_rec(2, 1), tf_point("a", 2, 1.0)]))
+    assert tf_steps(d, "a") == [1i64, 2] && tf_steps(d, "b").is_empty() && d.stats.purged == 3
+    // STOP (2) and CHECKPOINT (3) purge nothing.
+    for status in [2u64, 3] {
+        let e = tf_load(tf_cat([points.clone(), tf_log_rec(0, status)]))
+        assert e.stats.purged == 0
+    }
+}
+
+test "tf_restart: version 1 purges only the event's tags" {
+    let points = tf_cat([tf_point("a", 1, 1.0), tf_point("b", 1, 1.0), tf_point("a", 5, 1.0), tf_point("b", 5, 1.0)])
+    for version in ["brain.Event:1", "brain.Event:", "junk", ""] {
+        let d = tf_load(tf_cat([tf_version_rec(version), points.clone(), tf_point("a", 3, 1.0), tf_point("a", 4, 1.0)]))
+        assert tf_steps(d, "a") == [1i64, 3, 4] && tf_steps(d, "b") == [1i64, 5] && d.stats.purged == 1
+        assert d.tf_recent_step == 5
+    }
+    // No version at all, START ignored, and one tag twice in the restarting event: both of its points stay.
+    let twice = tf_event_rec(2, tf_cat([tf_simple("a", tf_f(7.0)), tf_simple("a", tf_f(8.0)), tf_simple("new", 0)]))
+    let d = tf_load(tf_cat([points.clone(), twice]))
+    assert tf_steps(d, "a") == [1i64, 2, 2] && d.series[0].vals == [1.0f32, 7.0, 8.0] && tf_steps(d, "b") == [1i64, 5] && tf_steps(d, "new") == [2i64]
+    let e = tf_load(tf_cat([points.clone(), tf_log_rec(0, 1)]))
+    assert e.stats.purged == 0 && e.tf_recent_step == 0
+    // Restarting at exactly a tag's last step replaces that point.
+    let same = tf_load(tf_cat([tf_point("a", 3, 1.0), tf_point("b", 5, 1.0), tf_point("a", 3, 2.0)]))
+    assert tf_steps(same, "a") == [3i64] && same.series[0].vals == [2.0f32]
+}
+
+test "tf_restart: version and recent step carry across a run's files" {
+    let d = tf_load(tf_cat([tf_version_rec("brain.Event:2"), tf_point("a", 5, 1.0)]))
+    assert tfevents_feed(mut d, tf_log_rec(4, 1), .Verify).status == .Done
+    assert d.stats.purged == 1
+    let e = tf_load(tf_point("a", 5, 1.0))
+    assert tfevents_feed(mut e, tf_point("a", 4, 2.0), .Verify).status == .Done
+    assert tf_steps(e, "a") == [4i64] && e.series[0].vals == [2.0f32]
+}
+
+test "tf_values: negative zero, NaN and infinity survive" {
+    let d = tf_load(tf_cat([
+        tf_point("a", 0, -0.0), tf_event_rec(1, tf_simple("a", 0x7fc00000)), tf_event_rec(2, tf_simple("a", 0x7f800000)),
+        tf_event_rec(3, tf_simple("a", 0xff800000)), tf_event_rec(4, tf_simple("a", 1)),
+    ]))
+    let v = d.series[0].vals.view_of()
+    assert std.f32.to_bits(v[0]) == 0x80000000u32 && std.f32.is_nan(v[1]) && std.f32.to_bits(v[2]) == 0x7f800000u32
+    assert std.f32.to_bits(v[3]) == 0xff800000u32 && std.f32.to_bits(v[4]) == 1
+    // Through a double and a half as well. A double too large for f32 becomes infinity.
+    assert tf_reads(tf_cat([tf_int(1, 2), tf_fix64(6, 0x8000000000000000u64)]), -0.0)
+    assert tf_reads(tf_cat([tf_int(1, 2), tf_fix64(6, 0xFFF0000000000000u64)]), std.f32.NEG_INFINITY)
+    assert tf_reads(tf_cat([tf_int(1, 2), tf_fix64(6, std.f64.to_bits(1.0e300))]), std.f32.INFINITY)
+    assert tf_reads(tf_cat([tf_int(1, 19), tf_int(13, 0x7C00)]), std.f32.INFINITY)
+    assert tf_reads(tf_cat([tf_int(1, 19), tf_int(13, 0x8000)]), -0.0)
+    let n = tf_one_tensor(tf_cat([tf_int(1, 2), tf_fix64(6, 0x7FF8000000000000u64)]))
+    assert std.f32.is_nan(n.series[0].vals[0])
+}
+
+fn tf_hval(d: RunData, key: str) -> Option<HVal> {
+    for h in d.hparams { if h.key == key { return .Some(h.val.clone()) } }
+    .None
+}
+
+test "tf_hparams: a real PyTorch file" {
+    let d = tf_load(tf_hex(TF_TORCH_HPARAMS))
+    assert d.hparams.len() == 3 && tf_hval(d, "lr") == .Some(HVal.Num { v: 0.001 })
+    assert tf_hval(d, "opt") == .Some(HVal.Text { v: "adam" }) && tf_hval(d, "amp") == .Some(HVal.Num { v: 1.0 })
+    assert d.tags.is_empty() && d.series.is_empty() && d.stats == ParseStats { records: 4 }
+}
+
+fn tf_entry(key: str, val: Vec<u8>) -> Vec<u8> { tf_sub(1, tf_cat([tf_text(1, key), tf_sub(2, val)])) }
+
+test "tf_hparams: number, string, bool, null and unsupported values" {
+    let ssi = tf_sub(3, tf_cat([
+        tf_entry("n", tf_fix64(2, std.f64.to_bits(-2.5))), tf_entry("s", tf_text(3, "")), tf_entry("t", tf_int(4, 1)), tf_entry("f", tf_int(4, 0)),
+        tf_entry("z", tf_int(1, 0)), tf_entry("list", tf_sub(6, [])), tf_entry("n", tf_fix64(2, std.f64.to_bits(4.0))),
+    ]))
+    let meta = tf_sub(9, tf_sub(1, tf_cat([tf_text(1, "hparams"), tf_sub(2, ssi)])))
+    let start = tf_sub(1, tf_cat([meta, tf_text(1, "_hparams_/session_start_info")]))
+    // A tensor beside the metadata, as TensorFlow writes it, still makes no chart.
+    let tensor = tf_sub(8, tf_cat([tf_int(1, 1), tf_fix32(5, 0)]))
+    let other = tf_sub(1, tf_cat([tf_text(1, "_hparams_/experiment"), tensor, tf_meta("hparams")]))
+    let d = tf_load(tf_event_rec(0, tf_cat([start, other, tf_simple("loss", 0)])))
+    assert d.tags.len() == 1 && d.tags[0].view_of() == b"loss"[..]
+    assert d.hparams.len() == 5 && d.hparams[0].key == "n" && d.hparams[0].val == HVal.Num { v: 4.0 }
+    assert tf_hval(d, "s") == .Some(HVal.Text { v: "" }) && tf_hval(d, "z") == .Some(HVal.Null)
+    assert tf_hval(d, "t") == .Some(HVal.Flag { v: true }) && tf_hval(d, "f") == .Some(HVal.Flag { v: false })
+    // The list value and the experiment tensor.
+    assert d.stats == ParseStats { records: 1, scalars: 1, skipped_non_scalar: 2 }
+}
