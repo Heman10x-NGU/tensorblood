@@ -510,3 +510,22 @@ test "wt_takes_over_from_the_loader" {
         assert wt_same(l.data, wt_full(.Jsonl, js))
     }
 }
+
+test "wt_tfevents_wins_during_live_tail" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("wt")?
+        defer { dir.close_quiet() }
+        let ev_path = dir.join("events.out.tfevents.1")?
+        let js_path = dir.join("metrics.jsonl")?
+        let ev = wt_events(5, 1)
+        wt_rewrite(ev_path, ev)?
+        wt_rewrite(js_path, wt_text("{\"step\": 0, \"m0\": 99.0, \"only_js\": 1.0}\n"))?
+        let rd = RunDir { name: "r", path: dir.path(), files: ["events.out.tfevents.1", "metrics.jsonl"] }
+        let l = load_run(tb_core.RunId { ix: 0u32 }, rd, .Verify)
+        wt_append_bytes(js_path, wt_text("{\"step\": 1, \"m0\": 123.0, \"only_js\": 2.0}\n"))?
+        let t = tail_run(mut l.files, mut l.data, .Verify, WT_BIG)
+        assert !t.reset && t.bytes > 0
+        let fresh = load_run(tb_core.RunId { ix: 0u32 }, RunDir { name: "r", path: dir.path(), files: ["events.out.tfevents.1", "metrics.jsonl"] }, .Verify)
+        assert wt_same(l.data, fresh.data)
+    }
+}

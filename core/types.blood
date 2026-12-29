@@ -187,6 +187,8 @@ pub struct RunData {
     pub tf_recent_step: i64 = -1
     /// Per local tag: 0 unknown, 1 scalars plugin, 2 other plugin (first metadata seen wins).
     pub tf_plugin: Vec<u8> = []
+    /// True when this local tag is owned by a `.tfevents` file (tfevents wins over text logs).
+    pub tag_from_tf: Vec<bool> = []
     /// `follow[t]` is the tag that came after `t` last time. Logs repeat, so this skips the hash.
     pub follow: Vec<u32> = []
     pub prev_tag: u32 = 0u32
@@ -202,6 +204,7 @@ pub fn RunData.tag(mut d: RunData, name: [u8]) -> u32 {
     d.tag_ix.insert(name.to_vec(), ix)
     d.series.push(Series {})
     d.tf_plugin.push(0u8)
+    d.tag_from_tf.push(false)
     d.follow.push(0u32)
     ix
 }

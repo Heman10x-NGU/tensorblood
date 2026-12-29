@@ -58,11 +58,60 @@ fn wt_stat(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoErr
     st
 }
 
+fn wt_has_tf(d: tb_core.RunData) -> bool {
+    for owned in d.tag_from_tf { if owned { return true } }
+    false
+}
+
+/// Merges text-file updates into `d` while keeping `.tfevents` ownership (section 4.3 rule 7).
+fn wt_merge_text(mut d: tb_core.RunData, move text: tb_core.RunData) {
+    let tb_core.RunData { tags, series, hparams, stats, .. } = move text
+    d.stats.records += stats.records
+    d.stats.scalars += stats.scalars
+    d.stats.skipped_non_scalar += stats.skipped_non_scalar
+    d.stats.bad_lines += stats.bad_lines
+    d.stats.purged += stats.purged
+    let i: u64 = 0
+    for s in move series {
+        let t = d.tag(tags[i]).to_u64()
+        if d.tag_from_tf[t] {
+            d.stats.purged += s.len()
+        } else {
+            for k in 0..s.len() {
+                d.series[t].push(s.step(k), s.wall(k), s.vals[k])
+            }
+        }
+        i += 1
+    }
+    for h in move hparams {
+        let tb_core.HParam { key, val } = move h
+        d.hparam(key, move val)
+    }
+}
+
 fn wt_feed(mut d: tb_core.RunData, mut c: FileCursor, buf: [u8], crc: tb_core.Crc) -> tb_core.Feed {
     match c.kind {
         .TfEvents => tb_core.tfevents_feed(mut d, buf, crc)
-        .Jsonl => tb_core.jsonl_feed(mut d, mut c.line, buf, false)
-        .Csv => tb_core.csv_feed(mut d, mut c.line, buf, false)
+        .Jsonl => {
+            if wt_has_tf(d) {
+                let tmp = tb_core.RunData.new()
+                let f = tb_core.jsonl_feed(mut tmp, mut c.line, buf, false)
+                wt_merge_text(mut d, move tmp)
+                f
+            } else {
+                tb_core.jsonl_feed(mut d, mut c.line, buf, false)
+            }
+        }
+        .Csv => {
+            if wt_has_tf(d) {
+                let tmp = tb_core.RunData.new()
+                let f = tb_core.csv_feed(mut tmp, mut c.line, buf, false)
+                wt_merge_text(mut d, move tmp)
+                f
+            } else {
+                tb_core.csv_feed(mut d, mut c.line, buf, false)
+            }
+        }
         _ => tb_core.Feed { consumed: 0, status: .Corrupt }
     }
 }
@@ -116,7 +165,21 @@ fn wt_append(mut c: FileCursor, mut d: tb_core.RunData, crc: tb_core.Crc, fd: st
         buf.clear()
         let got = std.sys.Fs.read_at(fd, c.off, want, mut buf)?
         left -= std.num.min(left, got)
+        let prev_tags = d.tags.len()
+        let prev_text_lens: Vec<u64> = []
+        if c.kind is .TfEvents {
+            for k in 0..prev_tags { prev_text_lens.push(if d.tag_from_tf[k] { 0 } else { d.series[k].len() }) }
+        }
         let f = wt_feed(mut d, mut c, buf.view_of(), crc)
+        if c.kind is .TfEvents {
+            for k in prev_tags..d.tag_from_tf.len() { d.tag_from_tf[k] = true }
+            for k in 0..prev_tags {
+                if !d.tag_from_tf[k] && prev_text_lens[k] > 0 && d.series[k].len() > prev_text_lens[k] {
+                    t.reset = true
+                    return
+                }
+            }
+        }
         c.off += f.consumed
         t.bytes += f.consumed
         if f.status is .Corrupt || (f.consumed == 0 && want >= WT_MAX_RECORD) { wt_mark(mut c, mut d); break }
@@ -140,7 +203,16 @@ fn wt_document(mut c: FileCursor, mut d: tb_core.RunData, fd: std.os.Fd, st: std
     let got = std.sys.Fs.read_at(fd, 0, st.len, mut buf)?
     left -= std.num.min(left, got)
     let ok = match c.kind {
-        .TrainerState => tb_core.trainer_state_load(mut d, buf.view_of())
+        .TrainerState => {
+            if wt_has_tf(d) {
+                let tmp = tb_core.RunData.new()
+                let good = tb_core.trainer_state_load(mut tmp, buf.view_of())
+                if good { wt_merge_text(mut d, move tmp) }
+                good
+            } else {
+                tb_core.trainer_state_load(mut d, buf.view_of())
+            }
+        }
         .ConfigYaml => tb_core.config_yaml_load(mut d, buf.view_of())
         _ => tb_core.hparams_json_load(mut d, buf.view_of())
     }

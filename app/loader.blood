@@ -156,6 +156,7 @@ fn ld_run(run: tb_core.RunId, dir: RunDir, crc: tb_core.Crc, eof: bool) -> RunLo
     for name in dir.files {
         if tb_core.classify(name) is .Some(kind) && kind == .TfEvents { ld_file(mut d, mut files, dir, name, kind, crc, eof) }
     }
+    for i in 0..d.tag_from_tf.len() { d.tag_from_tf[i] = true }
     let text = tb_core.RunData.new()
     for name in dir.files {
         if tb_core.classify(name) is .Some(kind) && kind != .TfEvents { ld_file(mut text, mut files, dir, name, kind, crc, eof) }
