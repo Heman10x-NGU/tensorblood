@@ -1,0 +1,6 @@
+namespace tb_core
+// STUB(T1D)
+/// Reallocates only when the size or the run count grows.
+pub fn Tile.resize(mut _t: Tile, _w: u32, _h: u32, _max_runs: u64) {}
+/// Draws the whole chart. `front` lists indices into `cs`, topmost first.
+pub fn Tile.draw(mut _t: Tile, _cs: [Curve], _front: [u32], _p: Paint) needs { std.tasks.Tasks } {}

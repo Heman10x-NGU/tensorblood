@@ -1,0 +1,7 @@
+namespace tensorblood
+// STUB(T1F)
+/// True: chart pixels are out of date.
+pub fn App.apply(mut _a: App, move _m: Msg) -> bool { false }
+/// Fills `tiles`, `tile_tags` and `tile_views`.
+pub fn App.relayout(mut _a: App) {}
+pub fn layout(_w: f32, _h: f32, _tab: Tab, _expanded: bool, _tags: u64, _first_row: u64) -> Vec<TileRect> { [] }

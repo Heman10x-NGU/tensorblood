@@ -1,0 +1,18 @@
+import sys, os, math, random, time, struct, multiprocessing as mp
+def one(a):
+    root, r, steps, noise, seed = a
+    from tensorboard.compat.proto import event_pb2, summary_pb2
+    from tensorboard.summary.writer.record_writer import RecordWriter
+    import numpy as np
+    g=np.random.default_rng(seed*1000+r).standard_normal((steps,3)).tolist()
+    d=f"{root}/run_{r:03d}"; os.makedirs(d); f=open(f"{d}/events.out.tfevents.{1798558000+r}.h","wb",1<<20); w=RecordWriter(f)
+    w.write(event_pb2.Event(wall_time=time.time(),file_version='brain.Event:2').SerializeToString())
+    rng=random.Random(r); lr0=10**rng.uniform(-4,-2); k=rng.uniform(2,6); V=summary_pb2.Summary.Value; S=summary_pb2.Summary; E=event_pb2.Event; tm=time.time
+    for i in range(steps):
+        t=i/steps; b=math.exp(-k*t); n=g[i]
+        for tag,v in (('train/loss',2.5*b+0.1+noise*n[0]),('train/acc',1-0.9*b+noise*0.3*n[1]),('train/lr',lr0*(1-t)),('train/grad_norm',1+abs(noise*3*n[2]))):
+            w.write(E(wall_time=tm(),step=i*10,summary=S(value=[V(tag=tag,simple_value=v)])).SerializeToString())
+    f.close()
+if __name__=='__main__':
+    root,runs,steps,noise,seed=sys.argv[1],int(sys.argv[2]),int(sys.argv[3]),float(sys.argv[4]),int(sys.argv[5])
+    with mp.Pool(9) as p: p.map(one,[(root,r,steps,noise,seed) for r in range(runs)],chunksize=1)

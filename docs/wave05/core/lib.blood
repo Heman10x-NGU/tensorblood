@@ -1,0 +1,2 @@
+/// Package root; the public API lives in the sibling files.
+namespace tb_core

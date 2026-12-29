@@ -1,0 +1,382 @@
+namespace rs
+
+const BLK: u64 = 16u64
+
+/// Opaque vertical fill of `[y0, y1)` in one contiguous column.
+@inline(always) @overflow(wrap)
+fn fill(mut col: [u8], base: u64, y0: u64, y1: u64, v: simd<u32, 4>) {
+    let p = base + y0 * 4
+    let e = base + y1 * 4
+    if e - p >= 16 {
+        let q = p
+        while q + 16 <= e { std.simd.u32x4.store(v, mut col, q); q += 16 }
+        std.simd.u32x4.store(v, mut col, e - 16)
+    } else {
+        let a = std.simd.u32x4.lane(v, 0)
+        while p < e {
+            col[p] = a.to_u8(); col[p + 1] = (a >> 8u32).to_u8(); col[p + 2] = (a >> 16u32).to_u8(); col[p + 3] = 255u8
+            p += 4
+        }
+    }
+}
+
+/// Blend one pixel with 8-bit coverage.
+@inline(always) @overflow(wrap)
+fn mix(mut col: [u8], p: u64, c: u32, a: u32) {
+    let ia = 256u32 - a
+    col[p] = ((col[p].to_u32() * ia + (c & 255u32) * a) >> 8u32).to_u8()
+    col[p + 1] = ((col[p + 1].to_u32() * ia + ((c >> 8u32) & 255u32) * a) >> 8u32).to_u8()
+    col[p + 2] = ((col[p + 2].to_u32() * ia + ((c >> 16u32) & 255u32) * a) >> 8u32).to_u8()
+}
+
+@inline(always) @overflow(wrap)
+fn t4(mut px: [u8], scr: [u8], s: u64, hb: u64, d: u64, wb: u64) {
+    let a = std.simd.u32x4.load(scr, s)
+    let b = std.simd.u32x4.load(scr, s + hb)
+    let c = std.simd.u32x4.load(scr, s + hb * 2)
+    let e = std.simd.u32x4.load(scr, s + hb * 3)
+    std.simd.u32x4.store(std.simd.u32x4.from_array([std.simd.u32x4.lane(a, 0), std.simd.u32x4.lane(b, 0), std.simd.u32x4.lane(c, 0), std.simd.u32x4.lane(e, 0)]), mut px, d + wb * 0)
+    std.simd.u32x4.store(std.simd.u32x4.from_array([std.simd.u32x4.lane(a, 1), std.simd.u32x4.lane(b, 1), std.simd.u32x4.lane(c, 1), std.simd.u32x4.lane(e, 1)]), mut px, d + wb * 1)
+    std.simd.u32x4.store(std.simd.u32x4.from_array([std.simd.u32x4.lane(a, 2), std.simd.u32x4.lane(b, 2), std.simd.u32x4.lane(c, 2), std.simd.u32x4.lane(e, 2)]), mut px, d + wb * 2)
+    std.simd.u32x4.store(std.simd.u32x4.from_array([std.simd.u32x4.lane(a, 3), std.simd.u32x4.lane(b, 3), std.simd.u32x4.lane(c, 3), std.simd.u32x4.lane(e, 3)]), mut px, d + wb * 3)
+}
+@inline(always) @overflow(wrap)
+fn put4(mut d: [u8], p: u64, v: u32) { d[p] = v.to_u8(); d[p + 1] = (v >> 8u32).to_u8(); d[p + 2] = (v >> 16u32).to_u8(); d[p + 3] = (v >> 24u32).to_u8() }
+@derive(Copy) struct Edge { at: u32, c: u32, a: u32 }
+@inline(always) @overflow(wrap)
+fn edge(mut es: Vec<Edge>, cov: [u64], base: u64, y: u64, c: u32, a: u32) {
+    if a != 0u32 && (cov[y >> 6] >> (y & 63)) & 1 == 0 { es.push(Edge { at: (base + y * 4).to_u32(), c, a }) }
+}
+/// 16 columns, column-major, plus the working memory of the one task that paints them.
+struct Block { px: Vec<u8> = [], es: Vec<Edge> = [], cov: Vec<u64> = [], acc: Vec<u32> = [], loc: Vec<f32> = [], gloc: Vec<f32> = [] }
+struct Tile { px: Vec<u8> = [], bl: Vec<Block> = [], w: u64 = 0, h: u64 = 0 }
+fn Tile.new(w: u64, h: u64) -> Tile {
+    let t = Tile { px: Vec.filled(w * h * 4, 0u8), w, h }
+    for _ in 0..((w + BLK - 1) / BLK) { t.bl.push(Block { px: Vec.filled(BLK * h * 4, 0u8), cov: Vec.filled((h + 63) / 64, 0u64), acc: Vec.filled((h + 1) * 4, 0u32) }) }
+    t
+}
+@overflow(wrap)
+fn paint(mut b: Block, x0: u64, w: u64, h: u64, cs: [Curve], inks: [u32], gh: bool, lut: [f32]) {
+    let runs = cs.len()
+    let gruns = if gh { runs } else { 0u64 }
+    let bg = std.simd.u32x4.splat(0xFF141414u32)
+    let z4 = std.simd.u32x4.splat(0u32)
+    let hf = h.to_f32()
+    let words = (h + 63) / 64
+    let n = if w - x0 < BLK { w - x0 } else { BLK }
+    b.loc.clear()
+    b.gloc.clear()
+    for r in 0..runs {
+        for j in 0..32u64 { b.loc.push(if j < n * 2 { cs[r].env[x0 * 2 + j] } else { 0.0f32 }) }
+        if gh { for j in 0..32u64 { b.gloc.push(if j < n * 2 { cs[r].genv[x0 * 2 + j] } else { 0.0f32 }) } }
+    }
+    for i in 0..n {
+        let base = i * h * 4
+        for k in 0..words { b.cov[k] = 0u64 }
+        b.es.clear()
+        for r in 0..runs {
+            let eb = r * 32 + i * 2
+            let lo = b.loc[eb]
+            let hi = b.loc[eb + 1]
+            let a = if lo < 0.0 { 0.0 } else { lo }
+            let e = if hi > hf { hf } else { hi }
+            if !(e > a) { continue }
+            let c = inks[r]
+            let ya = a.to_u64()
+            let yb = e.to_u64()
+            if ya == yb { edge(mut b.es, b.cov, base, ya, c, ((e - a) * 256.0).to_u32()); continue }
+            edge(mut b.es, b.cov, base, ya, c, (((ya + 1).to_f32() - a) * 256.0).to_u32())
+            if yb < h { edge(mut b.es, b.cov, base, yb, c, ((e - yb.to_f32()) * 256.0).to_u32()) }
+            let y0 = ya + 1
+            if yb <= y0 { continue }
+            let k0 = y0 >> 6
+            let k1 = (yb - 1) >> 6
+            let cv = std.simd.u32x4.splat(c)
+            for k in k0..=k1 {
+                let m = ~b.cov[k]
+                if k == k0 { m = m & (~0u64 << (y0 & 63)) }
+                if k == k1 { m = m & (~0u64 >> (63 - ((yb - 1) & 63))) }
+                if m == 0 { continue }
+                b.cov[k] = b.cov[k] | m
+                while m != 0 {
+                    let z = std.u64.trailing_zeros(m)
+                    let inv = ~(m >> z)
+                    let len = if inv == 0 { 64u64 } else { std.u64.trailing_zeros(inv) }
+                    fill(mut b.px, base, k * 64 + z, k * 64 + z + len, cv)
+                    if z + len >= 64 { break }
+                    m = m & (~0u64 << (z + len))
+                }
+            }
+        }
+        // under-layer: background and ghosts, only where no opaque pixel landed
+        if gruns > 0 {
+            let q: u64 = 0
+            while q < (h + 1) * 4 { std.simd.u32x4.store_slice(z4, mut b.acc, q); q += 4 }
+            for r in 0..gruns {
+                let eb = r * 32 + i * 2
+                let lo = b.gloc[eb]
+                let hi = b.gloc[eb + 1]
+                if !(hi > lo) || hi <= 0.0 || lo >= hf { continue }
+                let c = inks[r]
+                let v = std.simd.u32x4.from_array([c & 255u32, (c >> 8u32) & 255u32, (c >> 16u32) & 255u32, 1u32])
+                let p = (if lo < 0.0 { 0u64 } else { lo.to_u64() }) * 4
+                let e = (if hi > hf { h } else { hi.to_u64() }) * 4
+                std.simd.u32x4.store_slice(std.simd.u32x4.wrapping_add(std.simd.u32x4.load_slice(b.acc, p), v), mut b.acc, p)
+                std.simd.u32x4.store_slice(std.simd.u32x4.wrapping_sub(std.simd.u32x4.load_slice(b.acc, e), v), mut b.acc, e)
+            }
+            let s = z4
+            for y in 0..h {
+                s = std.simd.u32x4.wrapping_add(s, std.simd.u32x4.load_slice(b.acc, y * 4))
+                if (b.cov[y >> 6] >> (y & 63)) & 1 != 0 { continue }
+                let c = std.simd.u32x4.lane(s, 3)
+                let p = base + y * 4
+                if c == 0u32 { put4(mut b.px, p, 0xFF141414u32); continue }
+                let k = std.simd.f32x4.splat(lut[(c * 2).to_u64()])
+                let u = std.simd.f32x4.splat(lut[(c * 2 + 1).to_u64()])
+                let o = std.simd.f32x4.to_u32(std.simd.f32x4.fma(std.simd.u32x4.to_f32(s), k, u))
+                put4(mut b.px, p, std.simd.u32x4.lane(o, 0) | (std.simd.u32x4.lane(o, 1) << 8u32) | (std.simd.u32x4.lane(o, 2) << 16u32) | 0xFF000000u32)
+            }
+        } else {
+            for k in 0..words {
+                let m = ~b.cov[k]
+                if k == words - 1 && (h & 63) != 0 { m = m & (~0u64 >> (64 - (h & 63))) }
+                while m != 0 {
+                    let z = std.u64.trailing_zeros(m)
+                    let inv = ~(m >> z)
+                    let len = if inv == 0 { 64u64 } else { std.u64.trailing_zeros(inv) }
+                    fill(mut b.px, base, k * 64 + z, k * 64 + z + len, bg)
+                    if z + len >= 64 { break }
+                    m = m & (~0u64 << (z + len))
+                }
+            }
+        }
+        let j = b.es.len()
+        while j > 0 { j -= 1; let g = b.es[j]; mix(mut b.px, g.at.to_u64(), g.c, g.a) }
+    }
+}
+/// Rows `y0..` of the finished blocks into row-major pixels.
+@overflow(wrap)
+fn rows(mut px: [u8], bl: [Block], y0: u64, w: u64, h: u64) {
+    let nr = px.len() / (w * 4)
+    for bi in 0..bl.len() {
+        let x0 = bi * BLK
+        let src: [u8] = bl[bi].px
+        if w - x0 >= BLK {
+            let y: u64 = 0
+            while y + 4 <= nr {
+                for g in 0..4u64 { t4(mut px, src, (g * 4 * h + y0 + y) * 4, h * 4, (y * w + x0 + g * 4) * 4, w * 4) }
+                y += 4
+            }
+            while y < nr { for i in 0..BLK { for k in 0..4u64 { px[(y * w + x0 + i) * 4 + k] = src[(i * h + y0 + y) * 4 + k] } }; y += 1 }
+        } else {
+            for y in 0..nr { for i in 0..(w - x0) { for k in 0..4u64 { px[(y * w + x0 + i) * 4 + k] = src[(i * h + y0 + y) * 4 + k] } } }
+        }
+    }
+}
+fn Tile.draw(mut t: Tile, cs: [Curve], inks: [u32], gh: bool, lut: [f32]) needs { std.tasks.Tasks } {
+    let w = t.w
+    let h = t.h
+    std.tasks.par_for_chunks_mut(mut t.bl, 4) { ix, mut c => for i in 0..c.len() { paint(mut c[i], (ix * 4 + i) * BLK, w, h, cs, inks, gh, lut) } }
+    let bl: [Block] = t.bl
+    std.tasks.par_for_chunks_mut(mut t.px, w * 4 * 64) { ix, mut c => rows(mut c, bl, ix * 64, w, h) }
+}
+
+@derive(Copy) pub enum Msg { Quit }
+@derive(Copy) pub struct St { n: u64, cols: u64, tw: f32, th: f32 }
+fn draw(s: St, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box { h: .Fill }) { mut v =>
+        for r in 0..((s.n + s.cols - 1) / s.cols) {
+            v.row_ix(r, ui.Box {}) { mut v =>
+                for c in 0..s.cols {
+                    let i = r * s.cols + c
+                    if i < s.n { v.image("t${i}", ui.Size { w: s.tw, h: s.th }, ui.ImageId.external(ui.ExternalSlot { raw: (i + 1).to_u32() })) }
+                }
+            }
+        }
+    }
+}
+
+/// One curve's working memory.
+struct Curve { vals: Vec<f32> = [], sm: Vec<f32> = [], env: Vec<f32> = [], genv: Vec<f32> = [], lo: f32 = 0.0, hi: f32 = 0.0 }
+
+@overflow(wrap)
+fn ema(mut c: Curve, w: f64) {
+    let n = c.vals.len()
+    let last: f64 = 0.0
+    let wk: f64 = 1.0
+    let lo: f32 = 1.0e30
+    let hi: f32 = -1.0e30
+    let src: [f32] = c.vals
+    let dst: [f32] = std.Vec.slice_mut(mut c.sm, 0, n)
+    for i in 0..n {
+        let y = src[i].to_f64()
+        if !((y - y) == 0.0) { dst[i] = src[i]; continue }
+        last = last * w + (1.0 - w) * y
+        wk = wk * w
+        let o = (last / (1.0 - wk)).to_f32()
+        dst[i] = o
+        if o < lo { lo = o }
+        if o > hi { hi = o }
+    }
+    c.lo = lo
+    c.hi = hi
+}
+/// Exact extents of the polyline inside every pixel column, for uniform steps. No pyramid: scans every point.
+@overflow(wrap)
+fn env_scan(vals: [f32], mut out: [f32], w: u64, i0: f64, ppc: f64, y0: f32, sy: f32, half: f32) {
+    let n = vals.len()
+    let prev: f32 = 0.0
+    let have = false
+    for x in 0..w {
+        let a = std.num.min(std.f64.ceil(i0 + x.to_f64() * ppc).to_u64(), n)
+        let b = std.num.min(std.f64.ceil(i0 + (x + 1).to_f64() * ppc).to_u64(), n)
+        let lo: f32 = 1.0e30
+        let hi: f32 = -1.0e30
+        let i = a
+        if b - a >= 8 {
+            let vl = std.simd.f32x4.load_slice(vals, i)
+            let vh = vl
+            i += 4
+            while i + 4 <= b { let v = std.simd.f32x4.load_slice(vals, i); vl = std.simd.f32x4.min(vl, v); vh = std.simd.f32x4.max(vh, v); i += 4 }
+            lo = std.simd.f32x4.reduce_min(vl)
+            hi = std.simd.f32x4.reduce_max(vh)
+        }
+        while i < b { let v = vals[i]; if v < lo { lo = v }; if v > hi { hi = v }; i += 1 }
+        if have { if prev < lo { lo = prev }; if prev > hi { hi = prev } }
+        if b > a { prev = vals[b - 1]; have = true }
+        out[x * 2] = (y0 - hi) * sy - half
+        out[x * 2 + 1] = (y0 - lo) * sy + half
+    }
+}
+struct Chart { t: Tile = Tile {} }
+struct Done { k: u64, c: Chart }
+/// Four equal-length, all-finite curves at once: the dependency chain is shared by four lanes.
+@overflow(wrap)
+fn ema4(mut c: [Curve], w: f64) {
+    let n = c[0].vals.len()
+    let vw = std.simd.f64x2.splat(w)
+    let vb = std.simd.f64x2.splat(1.0 - w)
+    let la = std.simd.f64x2.splat(0.0)
+    let lb = la
+    let wk: f64 = 1.0
+    for i in 0..n {
+        let ya = std.simd.f64x2.from_array([c[0].vals[i].to_f64(), c[1].vals[i].to_f64()])
+        let yb = std.simd.f64x2.from_array([c[2].vals[i].to_f64(), c[3].vals[i].to_f64()])
+        la = std.simd.f64x2.fma(la, vw, std.simd.f64x2.mul(vb, ya))
+        lb = std.simd.f64x2.fma(lb, vw, std.simd.f64x2.mul(vb, yb))
+        wk = wk * w
+        let k = std.simd.f64x2.splat(1.0 / (1.0 - wk))
+        let oa = std.simd.f64x2.mul(la, k)
+        let ob = std.simd.f64x2.mul(lb, k)
+        c[0].sm[i] = std.simd.f64x2.lane(oa, 0).to_f32()
+        c[1].sm[i] = std.simd.f64x2.lane(oa, 1).to_f32()
+        c[2].sm[i] = std.simd.f64x2.lane(ob, 0).to_f32()
+        c[3].sm[i] = std.simd.f64x2.lane(ob, 1).to_f32()
+    }
+}
+/// One parallel pass over every curve of every chart, four at a time.
+fn curves(mut cs: [Curve], w: f64, do_ema: bool, ghosts: bool, tw: u64, h: u64, ppc: f64) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut cs, 4) { _, mut c =>
+        if do_ema { if c.len() == 4 { ema4(mut c, w) } else { for i in 0..c.len() { ema(mut c[i], w) } } }
+        for i in 0..c.len() { one_env(mut c[i], do_ema || w > 0.0, ghosts, tw, h, ppc) }
+    }
+}
+fn one_env(mut c: Curve, sm: bool, ghosts: bool, tw: u64, h: u64, ppc: f64) {
+    let sy = h.to_f32() / 6.0
+    if sm { env_scan(c.sm, mut c.env, tw, 0.0, ppc, 4.0, sy, 1.0) } else { env_scan(c.vals, mut c.env, tw, 0.0, ppc, 4.0, sy, 1.0) }
+    if ghosts { env_scan(c.vals, mut c.genv, tw, 0.0, ppc, 4.0, sy, 1.0) }
+}
+fn pct(mut v: Vec<u64>, q: u64) -> u64 { v.sort(); v[v.len() * q / 100] }
+
+/// Decreasing loss curve with bell-shaped noise, like the corpus.
+fn curve(n: u64, seed: u64, noise: f64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(n)
+    let s = seed * 7919 + 1
+    let y: f64 = 2.5
+    for _ in 0..n {
+        y = y * (1.0 - 4.0 / n.to_f64())
+        let g: f64 = 0.0
+        for _ in 0..4 { s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); g += (s >> 40).to_f64() / 16777216.0 - 0.5 }
+        out.push((y + 0.1 + noise * g * 1.73).to_f32())
+    }
+    out
+}
+pub fn main() -> u8 {
+    provide { ui.WindowHost, std.sys.SystemStdio, std.tasks.PoolTasks } {
+        let inks: Vec<u32> = []
+        for r in 0..256u64 { inks.push(0xFF000000u32 | ((r * 40503 + 0x404040) % 0xFFFFFF).to_u32()) }
+        let flut: Vec<f32> = [0.0, 20.0]
+        let t: f64 = 1.0
+        for n in 1..=1000u64 { t = t * 0.78; flut.push(((1.0 - t) / n.to_f64()).to_f32()); flut.push((20.0 * t).to_f32()) }
+        for (nc, cols, w, h, runs, pts) in [(4u64, 2u64, 1040u64, 732u64, 100u64, 10000u64), (4u64, 2u64, 1040u64, 732u64, 200u64, 25000u64), (1u64, 1u64, 2200u64, 1560u64, 100u64, 10000u64), (12u64, 4u64, 480u64, 420u64, 100u64, 10000u64)] {
+            for mode in [0u64, 1u64, 2u64] {
+                // 0: raw noisy lines, pan. 1: slider drag, smoothed lines only. 2: smoothed lines plus every noisy ghost, pan.
+                let sh = ui.Window.open(1440.0, 900.0, "pipe", .Dark, ui.SurfaceMode.Headless {})
+                defer sh.close()
+                let sc = ui.Scene.open<Msg>(256, 1440.0, 900.0)
+                let st = St { n: nc, cols, tw: (w / 2).to_f32(), th: (h / 2).to_f32() }
+                let ch: Vec<Chart> = []
+                let cs: Vec<Curve> = []
+                for k in 0..nc {
+                    ch.push(Chart { t: Tile.new(w, h) })
+                    for r in 0..runs { cs.push(Curve { vals: curve(pts, k * 1000 + r, 0.4), sm: Vec.filled(pts, 0.0f32), env: Vec.filled(w * 2, 0.0f32), genv: Vec.filled(w * 2, 0.0f32) }) }
+                }
+                let ta: Vec<u64> = []
+                let tb: Vec<u64> = []
+                let tp: Vec<u64> = []
+                let tt: Vec<u64> = []
+                let bad: u64 = 0
+                let gh = mode == 2
+                for f in 0..110u64 {
+                    let z = 1.0 - (f % 30).to_f64() * 0.01
+                    let ppc = pts.to_f64() * z / w.to_f64()
+                    let sm = if mode == 0 { 0.0 } else { 0.9 + (f % 9).to_f64() * 0.01 }
+                    let t0 = std.perf.now_ns()
+                    curves(mut cs, sm, mode == 1 || (mode == 2 && f == 0), gh, w, h, ppc)
+                    let t1 = std.perf.now_ns()
+                    let q: std.sync.Channel<Done> = std.sync.Channel.new(0)
+                    let back: Vec<Chart> = []
+                    let input = std.mem.replace<Vec<Chart>>(mut ch, move back)
+                    let todo: std.sync.Channel<Done> = std.sync.Channel.new(0)
+                    let kk: u64 = 0
+                    for c in move input { let _ = todo.send(Done { k: kk, c: move c }); kk += 1 }
+                    todo.close()
+                    scope {
+                        let t = fork {
+                            while true {
+                                let g = try todo.recv()
+                                let d = match move g { .Ok(x) => move x, .Err(_) => break }
+                                let Done { k, c } = move d
+                                                                c.t.draw(cs.view_of()[k * runs..(k + 1) * runs], inks, gh, flut)
+                                let _ = q.send(Done { k, c: move c })
+                            }
+                        }
+                        for _ in 0..nc {
+                            let got = try q.recv()
+                            match move got {
+                                .Ok(d) => {
+                                    if !sh.upload_external(ui.ExternalSlot { raw: (d.k + 1).to_u32() }, d.c.t.px.view_of(), w, h, .Bgra8) { bad += 1 }
+                                    let Done { k: _, c: cc } = move d
+                                    ch.push(move cc)
+                                }
+                                .Err(_) => bad += 1
+                            }
+                        }
+                        std.tasks.Task.join_ok(move t)
+                    }
+                    std.sync.Channel.release(move q)
+                    std.sync.Channel.release(move todo)
+                    let t4 = std.perf.now_ns()
+                    sc.invalidate()
+                    let kind = sc.step_host_with(st, mut sh, draw)
+                    if sh.present_offscreen(mut sc, kind, false) == 0 { bad += 1 }
+                    let t5 = std.perf.now_ns()
+                    if f >= 10 { ta.push((t1 - t0) / 1000); tb.push((t4 - t1) / 1000); tp.push((t5 - t4) / 1000); tt.push((t5 - t0) / 1000) }
+                }
+                std.sys.Stdio.eprintln("${nc}x${w}x${h} ${runs}x${pts} mode=${mode}: curves ${pct(mut ta, 50)} | raster+upload ${pct(mut tb, 50)} | present ${pct(mut tp, 50)} || frame p50 ${pct(mut tt, 50)} p95 ${pct(mut tt, 95)} p99 ${pct(mut tt, 99)} us, bad ${bad}")
+                if nc < 5 && runs == 100 { let _ = sh.screenshot("shot_${nc}_${mode}.png") }
+            }
+        }
+        0u8
+    }
+}

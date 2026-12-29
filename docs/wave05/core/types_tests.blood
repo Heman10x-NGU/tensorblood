@@ -1,0 +1,72 @@
+namespace tb_core
+
+/// The old flat layout, used as the oracle.
+struct TyFlat { steps: Vec<i64> = [], walls: Vec<f64> = [], vals: Vec<f32> = [] }
+fn ty_rng(mut s: u64) -> u64 { s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); s >> 20 }
+fn ty_same(s: Series, f: TyFlat) -> bool {
+    if s.len() != f.vals.len() { return false }
+    let xs: Vec<f64> = []
+    let ws: Vec<f64> = []
+    s.decode_x(.Step, 0, s.len(), mut xs)
+    s.decode_x(.Wall, 0, s.len(), mut ws)
+    for i in 0..s.len() {
+        if s.step(i) != f.steps[i] || std.f64.to_bits(s.wall(i)) != std.f64.to_bits(f.walls[i]) { return false }
+        if std.f64.to_bits(ws[i]) != std.f64.to_bits(f.walls[i]) || std.f64.to_bits(xs[i]) != std.f64.to_bits(f.steps[i].to_f64()) { return false }
+    }
+    true
+}
+test "types: steps and walls read back bit for bit" {
+    // kind 0 regular epoch, 1 irregular steps, 2 walls that are not ticks, 3 hostile extremes, 4 clock going backwards, 5 hourly points
+    for kind in 0..6u64 {
+        let r = kind + 11
+        let s = Series {}
+        let f = TyFlat {}
+        let step: i64 = 0
+        let wall: f64 = 1798558194.132798
+        for i in 0..3000u64 {
+            let q = ty_rng(mut r)
+            step = if kind == 1 { step + (q % 7).to_i64() - 1 } else if kind == 3 { (q << 20).to_i64() } else { step + 10 }
+            wall = if kind == 2 { i.to_f64() * 0.1 } else if kind == 3 && i % 5 == 0 { std.f64.from_bits(q << 20) } else if kind == 4 && i % 50 == 0 { wall - 2.0 } else if kind == 5 { wall + 3600.0 } else { wall + (q % 1000).to_f64() / 4194304.0 }
+            s.push(step, wall, i.to_f32())
+            f.steps.push(step)
+            f.walls.push(wall)
+            f.vals.push(i.to_f32())
+        }
+        assert ty_same(s, f)
+        if kind == 0 { assert s.step_runs.len() == 1 && s.wall_runs.len() == 1 && s.wall_raw.is_empty() && s.stride() is .Some(_) }
+        if kind == 2 { assert s.wall_raw.len() == 3000 && s.wall_ticks.is_empty() }
+    }
+}
+test "types: NaN and negative zero walls survive" {
+    let s = Series {}
+    s.push(0, 0.0, 1.0)
+    s.push(1, -0.0, 1.0)
+    s.push(2, std.f64.from_bits(0x7ff8000000000001u64), 1.0)
+    assert std.f64.to_bits(s.wall(0)) == 0 && std.f64.to_bits(s.wall(1)) == 0x8000000000000000u64
+    assert std.f64.to_bits(s.wall(2)) == 0x7ff8000000000001u64
+}
+test "types: rundata interns pushes and purges" {
+    let d = RunData.new()
+    let name: Vec<u8> = [108u8, 111u8]
+    let a = d.tag(name.view_of())
+    assert d.tag(name.view_of()) == a && d.tag_next(name.view_of()) == a
+    for s in 0..5i64 { d.push(a, s, 10.0 + s.to_f64(), s.to_f32()) }
+    d.purge_from(2, .None)
+    d.push(a, 2, 20.0, 9.0)
+    assert d.series[0].len() == 3 && d.series[0].steps_sorted && d.stats.purged == 3
+    d.push(a, 1, 21.0, 9.0)
+    assert !d.series[0].steps_sorted && d.series[0].walls_sorted
+    d.purge_from(2, .Some(a))
+    assert d.series[0].len() == 3 && !d.series[0].steps_sorted == (d.series[0].step(2) < d.series[0].step(1))
+}
+test "types: tag_next agrees with tag in any order" {
+    let d = RunData.new()
+    let names: Vec<Vec<u8>> = [[97u8], [98u8, 47u8], [99u8], [97u8, 97u8]]
+    let r: u64 = 5
+    for i in 0..400u64 {
+        let k = if i < 200 { i % 4 } else { ty_rng(mut r) % 4 }
+        let t = d.tag_next(names[k])
+        assert d.tags[t.to_u64()].view_of() == names[k].view_of() && t == d.tag(names[k])
+    }
+    assert d.tags.len() == 4
+}

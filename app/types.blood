@@ -1,0 +1,104 @@
+/// Wave 0.5 frozen app contract. Owned by the coordinator; no ticket may edit this file.
+namespace tensorblood
+
+@derive(Eq, Show)
+pub enum Mode { Window, Render { png: str, frames: u64, sweep: bool }, Bench, DumpSummary }
+
+@derive(Eq, Show)
+pub struct Opts { pub dir: str, pub mode: Mode = .Window, pub crc: tb_core.Crc = .Verify, pub width: f32 = 1440.0, pub height: f32 = 900.0, pub workers: u64 = 0 }
+
+@derive(Eq, Show)
+pub struct Usage { pub msg: str }
+
+/// One run directory: its display name relative to the root, and its files in byte order of name.
+pub struct RunDir { pub name: str, pub path: str, pub files: Vec<str> = [] }
+
+/// How far one file has been read. `ino`, `dev` and `len` detect replacement and truncation.
+pub struct FileCursor {
+    pub path: str
+    pub kind: tb_core.FileKind
+    pub off: u64 = 0
+    pub len: u64 = 0
+    pub ino: u64 = 0
+    pub dev: u64 = 0
+    pub mtime_ns: i64 = 0
+    pub corrupt: bool = false
+    pub line: tb_core.LineState = tb_core.LineState {}
+}
+
+/// What a loader task moves to the UI thread.
+pub struct RunLoad { pub run: tb_core.RunId, pub data: tb_core.RunData, pub files: Vec<FileCursor> = [] }
+
+@derive(Copy, Eq, Show)
+pub enum Tab { Scalars, HParams }
+
+@derive(Eq)
+pub enum Msg {
+    Filter { text: str }
+    FilterFocus
+    ToggleRun { run: tb_core.RunId }
+    SoloRun { run: tb_core.RunId }
+    AllRuns { on: bool }
+    Smooth { w: f32 }
+    SetX { axis: tb_core.XAxis }
+    SetY { scale: tb_core.YScale }
+    SetTab { tab: Tab }
+    Expand { tag: Option<tb_core.TagId> }
+    ScrollTiles { rows: i64 }
+    Hover { tile: u32, x: f32, y: f32 }
+    HoverEnd
+    DragStart { tile: u32, x: f32, y: f32, pan: bool }
+    DragMove { tile: u32, x: f32, y: f32 }
+    DragEnd { tile: u32, x: f32, y: f32 }
+    DragCancel
+    ZoomAt { tile: u32, x: f32, y: f32, dy: f32 }
+    ResetZoom
+    Quit
+}
+
+/// A plot rectangle in points, relative to the window. `slot` is 1-based and names the `ui.ExternalSlot`.
+@derive(Copy, Eq, Show)
+pub struct TileRect { pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub slot: u32 }
+
+/// Pointer position inside plot `tile` (an index into `App.tiles`), in points from its top left.
+@derive(Copy, Eq, Show)
+pub struct Hover { pub tile: u32, pub x: f32, pub y: f32 }
+@derive(Copy, Eq, Show)
+pub struct Drag { pub tile: u32, pub x0: f32, pub y0: f32, pub x1: f32, pub y1: f32, pub pan: bool }
+@derive(Copy, Eq, Show)
+pub struct Span { pub lo: f64, pub hi: f64 }
+
+/// All UI state. `state.blood` is the only writer, except `store`, `files`, `loading`,
+/// `uploaded`, `frame_us` and fitted `tile_views` y ranges, written between poll and step.
+pub struct App {
+    pub store: tb_core.RunStore = tb_core.RunStore.new()
+    /// Indexed by `RunId.ix`.
+    pub files: Vec<Vec<FileCursor>> = []
+    pub win_w: f32 = 1440.0
+    pub win_h: f32 = 900.0
+    pub tab: Tab = .Scalars
+    pub smooth: f32 = 0.6
+    pub xaxis: tb_core.XAxis = .Step
+    pub yscale: tb_core.YScale = .Linear
+    pub filter: str = ""
+    pub filter_ok: bool = true
+    pub expanded: Option<tb_core.TagId> = .None
+    pub first_row: u64 = 0
+    /// Shared by every tile; `.None` fits the data.
+    pub zoom_x: Option<Span> = .None
+    /// Applies to `zoom_y_tag` only; other tiles fit y to the visible x range.
+    pub zoom_y: Option<Span> = .None
+    pub zoom_y_tag: tb_core.TagId = tb_core.TagId { ix: 0u32 }
+    pub hover: Option<Hover> = .None
+    pub drag: Option<Drag> = .None
+    /// Written by `App.relayout`; equal lengths, one entry per visible tile, at most 12.
+    pub tiles: Vec<TileRect> = []
+    pub tile_tags: Vec<tb_core.TagId> = []
+    /// `y0 > y1` asks for a fit to the visible data; `chart.blood` replaces it with the fitted range before `draw`.
+    pub tile_views: Vec<tb_core.Viewport> = []
+    /// Slots `1..=uploaded` hold pixels; `draw` shows a placeholder for the rest.
+    pub uploaded: u32 = 0u32
+    pub loading: u64 = 0
+    pub frame_us: u64 = 0
+    pub quit: bool = false
+}

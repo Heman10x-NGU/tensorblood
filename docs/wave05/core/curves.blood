@@ -1,0 +1,14 @@
+namespace tb_core
+// STUB(T1C)
+/// One curve, the reference implementation of section 4.4 rule 2.
+pub fn ema(_vals: [f32], _w: f64, mut _out: Vec<f32>) {}
+/// Extents of the polyline through (x_at(i), vals[i]) inside each of `w` columns.
+pub fn envelope(_s: Series, _vals: [f32], _vp: Viewport, _w: u32, mut _out: Env) {}
+/// Refreshes smoothing (when stale), `line`, and `ghost` for every curve, in one parallel pass.
+pub fn curves_update(mut _cs: [Curve], _s: RunStore, _plots: [Plot], _smooth: f64, _ghosts: bool) needs { std.tasks.Tasks } {}
+/// Y range that fits every curve of plot `plot`, with 5% padding; raw values, also on a log axis.
+pub fn fit_y(_cs: [Curve], _plot: u32, _scale: YScale) -> (f64, f64) { (0.0, 1.0) }
+pub fn to_px(_vp: Viewport, _w: u32, _h: u32, _x: f64, _y: f64) -> Option<Px> { .None }
+pub fn from_px(_vp: Viewport, _w: u32, _h: u32, _p: Px) -> (f64, f64) { (0.0, 0.0) }
+pub fn nearest(_s: Series, _axis: XAxis, _x: f64) -> Option<u64> { .None }
+pub fn ticks(_lo: f64, _hi: f64, _max_n: u64, _scale: YScale, mut _out: Vec<f64>) {}

@@ -1,0 +1,11 @@
+Package {
+    name: "tb_core"
+    src: "."
+    caps: []
+    test_caps: [.Scheduler]
+    deps: [
+        Dep { name: "regex", source: .Blood },
+        Dep { name: "csv", source: .Blood },
+        Dep { name: "yaml", source: .Blood },
+    ]
+}

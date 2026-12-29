@@ -1,0 +1,6 @@
+namespace tensorblood
+// STUB(T1E)
+pub fn discover(_root: str) -> Vec<RunDir> needs { std.sys.Fs } fails { std.sys.IoError } { [] }
+pub fn load_run(run: tb_core.RunId, _dir: RunDir, _crc: tb_core.Crc) -> RunLoad needs { std.sys.Fs } { RunLoad { run, data: tb_core.RunData.new() } }
+pub fn load_all(_ch: std.sync.Channel<RunLoad>, _dirs: Vec<RunDir>, _crc: tb_core.Crc, _workers: u64) needs { std.sys.Fs, std.tasks.Tasks } {}
+pub fn load_sync(_dirs: Vec<RunDir>, _crc: tb_core.Crc, _workers: u64) -> Vec<RunLoad> needs { std.sys.Fs, std.tasks.Tasks } { [] }

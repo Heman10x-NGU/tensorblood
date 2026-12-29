@@ -1,0 +1,363 @@
+/// Wave 0.5 frozen contract. Owned by the coordinator; no ticket may edit this file.
+namespace tb_core
+
+/// Dense indices into `RunStore.runs` and `RunStore.tags`; never reused within a session.
+@derive(Copy, Eq, Hash, Show)
+pub struct RunId { pub ix: u32 }
+@derive(Copy, Eq, Hash, Show)
+pub struct TagId { pub ix: u32 }
+
+@derive(Copy, Eq, Show)
+pub enum XAxis { Step, Relative, Wall }
+@derive(Copy, Eq, Show)
+pub enum YScale { Linear, Log10 }
+@derive(Copy, Eq, Show)
+pub enum FileKind { TfEvents, Jsonl, Csv, TrainerState, ConfigYaml, HparamsJson }
+
+/// Points `at..` (up to the next run) have step `first + (i - at) * stride`. Regular logging needs one of these per series.
+@derive(Copy, Eq, Show)
+pub struct StepRun { pub at: u64, pub first: i64, pub stride: i64 }
+/// Points `at..` have wall time `(base + ticks[i]) / WALL_HZ`.
+@derive(Copy, Eq, Show)
+pub struct WallRun { pub at: u64, pub base: i64 }
+
+/// Epoch seconds near 1.7e9 are exact multiples of 2^-22 s as `f64`, so a `u32` tick offset is lossless.
+pub const WALL_HZ: f64 = 4194304.0
+
+/// One scalar curve. Append-only through `push`; read through `step`, `wall`, `x_at` and `decode_x`.
+/// Every step and wall time reads back bit for bit. Only this file touches the column fields.
+pub struct Series {
+    pub vals: Vec<f32> = []
+    pub step_runs: Vec<StepRun> = []
+    pub wall_runs: Vec<WallRun> = []
+    pub wall_ticks: Vec<u32> = []
+    /// Used instead of `wall_runs` and `wall_ticks` once any wall time cannot be a tick.
+    pub wall_raw: Vec<f64> = []
+    pub next_step: i64 = 0
+    pub last_step: i64 = 0
+    pub last_wall: f64 = 0.0
+    /// Non-decreasing so far. When false for the chosen axis, binary search is illegal.
+    pub steps_sorted: bool = true
+    pub walls_sorted: bool = true
+    /// Bumped on every append or purge; caches key on it.
+    pub rev: u64 = 0
+}
+
+pub fn Series.len(s: Series) -> u64 { s.vals.len() }
+
+@inline @overflow(wrap)
+pub fn Series.push(mut s: Series, step: i64, wall: f64, val: f32) {
+    let n = s.vals.len()
+    let m = s.step_runs.len()
+    if m > 0 && step == s.next_step && n - s.step_runs[m - 1].at > 1 {
+        s.next_step = step + s.step_runs[m - 1].stride
+    } else { s.push_step_slow(n, step) }
+    if n > 0 {
+        if step < s.last_step { s.steps_sorted = false }
+        if !(wall >= s.last_wall) { s.walls_sorted = false }
+    }
+    s.last_step = step
+    s.last_wall = wall
+    s.push_wall(n, wall)
+    s.vals.push(val)
+    s.rev += 1
+}
+
+@inline(never) @overflow(wrap)
+priv fn Series.push_step_slow(mut s: Series, n: u64, step: i64) {
+    let m = s.step_runs.len()
+    if m > 0 && n - s.step_runs[m - 1].at == 1 {
+        let stride = step - s.step_runs[m - 1].first
+        s.step_runs[m - 1].stride = stride
+        s.next_step = step + stride
+    } else {
+        s.step_runs.push(StepRun { at: n, first: step, stride: 0 })
+        s.next_step = step
+    }
+}
+
+@inline @overflow(wrap)
+priv fn Series.push_wall(mut s: Series, n: u64, wall: f64) {
+    if s.wall_raw.len() > 0 { s.wall_raw.push(wall); return }
+    let t = (wall * WALL_HZ).to_i64()
+    let m = s.wall_runs.len()
+    let exact = std.f64.to_bits(t.to_f64() / WALL_HZ) == std.f64.to_bits(wall)
+    if exact && m > 0 && t >= s.wall_runs[m - 1].base && t - s.wall_runs[m - 1].base <= 4294967295 {
+        s.wall_ticks.push((t - s.wall_runs[m - 1].base).to_u32())
+    } else if exact && m * 4 <= n + 64 {
+        s.wall_runs.push(WallRun { at: n, base: t })
+        s.wall_ticks.push(0u32)
+    } else {
+        let raw: Vec<f64> = Vec.with_capacity(n + 1)
+        for i in 0..n { raw.push(s.wall(i)) }
+        raw.push(wall)
+        s.wall_raw = move raw
+        s.wall_runs = []
+        s.wall_ticks = []
+    }
+}
+
+/// O(log runs); one run for regular logs. For a scan use `decode_x`.
+@overflow(wrap)
+pub fn Series.step(s: Series, i: u64) -> i64 {
+    let lo: u64 = 0
+    let hi = s.step_runs.len()
+    while hi - lo > 1 { let mid = (lo + hi) / 2; if s.step_runs[mid].at <= i { lo = mid } else { hi = mid } }
+    s.step_runs[lo].first + (i - s.step_runs[lo].at).to_i64() * s.step_runs[lo].stride
+}
+
+@overflow(wrap)
+pub fn Series.wall(s: Series, i: u64) -> f64 {
+    if s.wall_raw.len() > 0 { return s.wall_raw[i] }
+    let lo: u64 = 0
+    let hi = s.wall_runs.len()
+    while hi - lo > 1 { let mid = (lo + hi) / 2; if s.wall_runs[mid].at <= i { lo = mid } else { hi = mid } }
+    (s.wall_runs[lo].base + s.wall_ticks[i].to_i64()).to_f64() / WALL_HZ
+}
+
+/// X in axis units: step, hours since this series' first point (TensorBoard's rule), or epoch seconds.
+pub fn Series.x_at(s: Series, i: u64, axis: XAxis) -> f64 {
+    match axis {
+        .Step => s.step(i).to_f64()
+        .Relative => (s.wall(i) - s.wall(0)) / 3600.0
+        .Wall => s.wall(i)
+    }
+}
+
+/// Replaces `out` with `x_at(i, axis)` for `i` in `[lo, hi)`, in one linear pass.
+@overflow(wrap)
+pub fn Series.decode_x(s: Series, axis: XAxis, lo: u64, hi: u64, mut out: Vec<f64>) {
+    out.clear()
+    if hi <= lo { return }
+    if axis is .Step {
+        let k: u64 = 0
+        for i in lo..hi {
+            while k + 1 < s.step_runs.len() && s.step_runs[k + 1].at <= i { k += 1 }
+            out.push((s.step_runs[k].first + (i - s.step_runs[k].at).to_i64() * s.step_runs[k].stride).to_f64())
+        }
+        return
+    }
+    let w0 = s.wall(0)
+    let rel = axis is .Relative
+    let raw = s.wall_raw.len() > 0
+    let k: u64 = 0
+    for i in lo..hi {
+        let w = if raw { s.wall_raw[i] } else {
+            while k + 1 < s.wall_runs.len() && s.wall_runs[k + 1].at <= i { k += 1 }
+            (s.wall_runs[k].base + s.wall_ticks[i].to_i64()).to_f64() / WALL_HZ
+        }
+        out.push(if rel { (w - w0) / 3600.0 } else { w })
+    }
+}
+
+pub fn Series.sorted_on(s: Series, axis: XAxis) -> bool {
+    if axis is .Step { s.steps_sorted } else { s.walls_sorted }
+}
+
+/// The single stride when the whole series is one regular run, else `.None`. Enables the O(1) column lookup.
+pub fn Series.stride(s: Series) -> Option<StepRun> {
+    if s.step_runs.len() == 1 && s.step_runs[0].stride > 0 { .Some(s.step_runs[0]) } else { .None }
+}
+
+@derive(Eq, Show)
+pub enum HVal { Null, Num { v: f64 }, Flag { v: bool }, Text { v: str } }
+pub struct HParam { pub key: str, pub val: HVal }
+
+/// Why input was not turned into points. Shown in the UI and in `--dump-summary`; never dropped silently.
+@derive(Copy, Eq, Show)
+pub struct ParseStats {
+    pub bytes: u64 = 0
+    pub records: u64 = 0
+    pub scalars: u64 = 0
+    pub skipped_non_scalar: u64 = 0
+    pub bad_lines: u64 = 0
+    pub corrupt_files: u64 = 0
+    pub purged: u64 = 0
+}
+
+/// Everything parsed from one run directory. One loader task owns it, then moves it to the UI thread.
+pub struct RunData {
+    pub tag_ix: Map<Vec<u8>, u32> = Map.new()
+    pub tags: Vec<Vec<u8>> = []
+    pub series: Vec<Series> = []
+    pub hparams: Vec<HParam> = []
+    pub stats: ParseStats = ParseStats {}
+    /// TensorBoard restart rules, carried across the run's event files in name order.
+    pub tf_version: f64 = 0.0
+    pub tf_recent_step: i64 = -1
+    /// Per local tag: 0 unknown, 1 scalars plugin, 2 other plugin (first metadata seen wins).
+    pub tf_plugin: Vec<u8> = []
+    /// `follow[t]` is the tag that came after `t` last time. Logs repeat, so this skips the hash.
+    pub follow: Vec<u32> = []
+    pub prev_tag: u32 = 0u32
+}
+
+pub fn RunData.new() -> RunData { RunData {} }
+
+/// Local index of `name`, interning it on first sight. Allocates only for a new tag.
+pub fn RunData.tag(mut d: RunData, name: [u8]) -> u32 {
+    if d.tag_ix.index_of_slice_opt(name) is .Some(slot) { return d.tag_ix.values_view()[slot] }
+    let ix = d.tags.len().to_u32()
+    d.tags.push(name.to_vec())
+    d.tag_ix.insert(name.to_vec(), ix)
+    d.series.push(Series {})
+    d.tf_plugin.push(0u8)
+    d.follow.push(0u32)
+    ix
+}
+
+/// Same result as `tag`, faster when tags repeat in the same order.
+@inline
+pub fn RunData.tag_next(mut d: RunData, name: [u8]) -> u32 {
+    if d.tags.len() > 0 {
+        let g = d.follow[d.prev_tag.to_u64()]
+        if d.tags[g.to_u64()].view_of() == name { d.prev_tag = g; return g }
+    }
+    let t = d.tag(name)
+    d.follow[d.prev_tag.to_u64()] = t
+    d.prev_tag = t
+    t
+}
+
+@inline
+pub fn RunData.push(mut d: RunData, tag: u32, step: i64, wall: f64, val: f32) {
+    d.series[tag.to_u64()].push(step, wall, val)
+    d.stats.scalars += 1
+}
+
+/// Sets `key`; a repeated key keeps its position and takes the last value.
+pub fn RunData.hparam(mut d: RunData, key: str, move val: HVal) {
+    for i in 0..d.hparams.len() {
+        if d.hparams[i].key == key {
+            d.hparams[i].val = move val
+            return
+        }
+    }
+    d.hparams.push(HParam { key: key.clone(), val: move val })
+}
+
+/// Removes every point with `step >= from`, in one series or (`.None`) all of them. Rare, so it rebuilds.
+pub fn RunData.purge_from(mut d: RunData, from: i64, only: Option<u32>) {
+    for t in 0..d.series.len() {
+        if only is .Some(o) && o.to_u64() != t { continue }
+        let n = d.series[t].len()
+        let keep = Series {}
+        for i in 0..n {
+            let st = d.series[t].step(i)
+            if st < from { keep.push(st, d.series[t].wall(i), d.series[t].vals[i]) }
+        }
+        if keep.len() < n {
+            d.stats.purged += n - keep.len()
+            keep.rev = d.series[t].rev + 1
+            d.series[t] = move keep
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Crc { Verify, Skip }
+
+/// Carried between feeds of one JSONL or CSV file.
+pub struct LineState { pub line: u64 = 0, pub header: Vec<Vec<u8>> = [] }
+
+/// `consumed` bytes of the fed slice are finished; the caller re-feeds from there.
+@derive(Copy, Eq, Show)
+pub enum FeedStatus { Done, NeedMore, Corrupt }
+@derive(Copy, Eq, Show)
+pub struct Feed { pub consumed: u64, pub status: FeedStatus }
+
+/// Data window of one chart, in axis units. `y0`/`y1` are raw values, also when `yscale` is `Log10`.
+@derive(Copy, Eq, Show)
+pub struct Viewport {
+    pub x0: f64
+    pub x1: f64
+    pub y0: f64
+    pub y1: f64
+    pub xaxis: XAxis = .Step
+    pub yscale: YScale = .Linear
+}
+
+/// Pixel position in a plot; y grows downward.
+@derive(Copy, Eq, Show)
+pub struct Px { pub x: f32, pub y: f32 }
+
+/// The curve's vertical extent inside each pixel column, in y-axis units (`log10` already applied on a log axis).
+/// `span[2 * x]` is the lowest value and `span[2 * x + 1]` the highest; an empty column has lowest > highest.
+pub struct Env {
+    pub span: Vec<f32> = []
+    /// Columns holding a NaN or infinity, ascending.
+    pub bad_x: Vec<u32> = []
+    /// Extremes over all columns; `lo > hi` when nothing is visible.
+    pub lo: f32 = 3.4e38
+    pub hi: f32 = -3.4e38
+}
+
+/// One chart: which tag, which window, how many device pixels.
+@derive(Copy, Eq, Show)
+pub struct Plot { pub tag: TagId, pub vp: Viewport, pub w: u32, pub h: u32 }
+
+/// One run on one chart, with its cached smoothing.
+pub struct Curve {
+    pub plot: u32
+    pub run: RunId
+    pub rgb: u32
+    pub smooth: Vec<f32> = []
+    /// `smooth` is valid for this series `rev` and weight; `rev == 0` means never computed.
+    pub smooth_rev: u64 = 0
+    pub smooth_w: f64 = 0.0
+    pub line: Env = Env {}
+    /// The raw values, drawn faintly behind `line`. Empty when ghosts are off.
+    pub ghost: Env = Env {}
+}
+
+/// An anti-aliased pixel waiting to be blended after the opaque spans.
+@derive(Copy)
+pub struct Edge { pub at: u32, pub rgb: u32, pub a: u32 }
+
+/// 16 pixel columns stored column by column, plus the scratch of the one task that paints them.
+pub struct Block {
+    pub px: Vec<u8> = []
+    pub cov: Vec<u64> = []
+    pub edges: Vec<Edge> = []
+    pub acc: Vec<u32> = []
+    pub near: Vec<f32> = []
+}
+
+/// `px` is `w * h * 4` BGRA8 bytes, opaque (`A = 255`), row 0 at the top. `blocks` is private to the rasterizer.
+pub struct Tile { pub px: Vec<u8> = [], pub w: u32 = 0u32, pub h: u32 = 0u32, pub blocks: Vec<Block> = [], pub ghost_lut: Vec<f32> = [] }
+
+/// How to draw one chart. Colors are `0xRRGGBB`. `y_top` and `y_per_px` are in `Env` units.
+pub struct Paint {
+    pub bg: u32
+    pub grid: u32
+    pub grid_x: Vec<f32> = []
+    pub grid_y: Vec<f32> = []
+    pub y_top: f64
+    pub y_per_px: f64
+    pub half_width: f32 = 1.0
+    pub ghosts: bool = true
+}
+
+pub struct Run {
+    pub name: str
+    pub data: RunData = RunData {}
+    pub loaded: bool = false
+    /// The user's checkbox.
+    pub visible: bool = true
+    /// The regex filter.
+    pub matched: bool = true
+    /// Global tag index to local index + 1; 0 means absent.
+    pub tag_local: Vec<u32> = []
+}
+pub struct RunStore {
+    pub runs: Vec<Run> = []
+    pub tags: Vec<Vec<u8>> = []
+    pub tag_ix: Map<Vec<u8>, u32> = Map.new()
+    pub rev: u64 = 0
+}
+pub fn RunStore.new() -> RunStore { RunStore {} }
+
+pub const PALETTE: [u32; 16] = [
+    0x4C9AFFu32, 0xFF8F3Du32, 0x3DDC97u32, 0xFF5C7Au32, 0xB18CFFu32, 0xFFD23Fu32, 0x2BD4E8u32, 0xFF7BD5u32,
+    0x9BE15Du32, 0xF2A65Au32, 0x7AA2F7u32, 0xE0626Eu32, 0x5EEAD4u32, 0xD9A8FFu32, 0xC4B454u32, 0xA0AEC0u32,
+]

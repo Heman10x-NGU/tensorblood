@@ -1,0 +1,8 @@
+namespace tb_core
+// STUB(T1B)
+pub fn classify(_name: str) -> Option<FileKind> { .None }
+pub fn jsonl_feed(mut _d: RunData, mut _st: LineState, _buf: [u8], _eof: bool) -> Feed { Feed { consumed: 0, status: .NeedMore } }
+pub fn csv_feed(mut _d: RunData, mut _st: LineState, _buf: [u8], _eof: bool) -> Feed { Feed { consumed: 0, status: .NeedMore } }
+pub fn trainer_state_load(mut _d: RunData, _doc: [u8]) -> bool { false }
+pub fn hparams_json_load(mut _d: RunData, _doc: [u8]) -> bool { false }
+pub fn config_yaml_load(mut _d: RunData, _doc: [u8]) -> bool { false }

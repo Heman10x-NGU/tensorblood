@@ -1,0 +1,5 @@
+namespace tensorblood
+// STUB(T1E)
+pub fn parse_args(_args: [str]) -> Opts fails { Usage } { fail Usage { msg: "stub" } }
+pub fn dump_summary(_s: tb_core.RunStore) needs { std.sys.Stdio } {}
+pub fn bench(_o: Opts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } { 1u8 }

@@ -1,0 +1,8 @@
+.blood/
+.bench-venv/
+*.png
+!docs/*.png
+bench/data/
+target/
+tensorblood
+.DS_Store

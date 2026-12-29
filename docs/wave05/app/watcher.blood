@@ -1,0 +1,4 @@
+namespace tensorblood
+// STUB(T1E)
+pub struct Tailed { pub bytes: u64, pub reset: bool, pub more: bool }
+pub fn tail_run(mut _files: Vec<FileCursor>, mut _d: tb_core.RunData, _crc: tb_core.Crc, _budget: u64) -> Tailed needs { std.sys.Fs } { Tailed { bytes: 0, reset: false, more: false } }

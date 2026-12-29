@@ -1,0 +1,15 @@
+namespace tb_core
+// STUB(T1C)
+pub fn RunStore.reserve_run(mut _s: RunStore, _name: str) -> RunId { RunId { ix: 0u32 } }
+pub fn RunStore.fill(mut _s: RunStore, _run: RunId, move _d: RunData) {}
+/// Call after tailing added local tags.
+pub fn RunStore.sync_tags(mut _s: RunStore, _run: RunId) {}
+pub fn RunStore.series_ix(_s: RunStore, _run: RunId, _tag: TagId) -> Option<u64> { .None }
+/// False: bad regex, old filter kept.
+pub fn RunStore.filter(mut _s: RunStore, _pattern: str) -> bool { false }
+/// loaded && visible && matched
+pub fn RunStore.shown(_s: RunStore, _run: RunId) -> bool { false }
+/// Keys whose value differs, or is missing somewhere, across shown runs.
+pub fn RunStore.hparam_diff(_s: RunStore) -> Vec<str> { [] }
+/// Smallest and largest x over the shown runs that have `tag`.
+pub fn RunStore.x_extent(_s: RunStore, _tag: TagId, _axis: XAxis) -> Option<(f64, f64)> { .None }

@@ -1,0 +1,239 @@
+namespace ing
+
+@derive(Copy)
+pub struct StepSeg { pub at: u64, pub first: i64, pub stride: i64 }
+@derive(Copy)
+pub struct WallSeg { pub at: u64, pub base: i64 }
+
+pub const TICKS_PER_S: f64 = 4194304.0
+
+pub struct Series {
+    pub vals: Vec<f32> = []
+    pub step_segs: Vec<StepSeg> = []
+    pub wall_segs: Vec<WallSeg> = []
+    pub wall_ticks: Vec<u32> = []
+    pub wall_raw: Vec<f64> = []
+    pub next_step: i64 = 0
+    pub last_step: i64 = 0
+    pub last_wall: f64 = 0.0
+    pub steps_sorted: bool = true
+    pub walls_sorted: bool = true
+    pub rev: u64 = 0
+}
+
+@inline @overflow(wrap)
+fn Series.push(mut s: Series, step: i64, wall: f64, val: f32) {
+    let n = s.vals.len()
+    // steps: arithmetic runs
+    if n > 0 && step == s.next_step && n - s.step_segs[s.step_segs.len() - 1].at > 1 {
+        s.next_step = step + s.step_segs[s.step_segs.len() - 1].stride
+    } else { s.push_step_slow(n, step) }
+    if n > 0 {
+        if step < s.last_step { s.steps_sorted = false }
+        if !(wall >= s.last_wall) { s.walls_sorted = false }
+    }
+    s.last_step = step
+    s.last_wall = wall
+    // walls: u32 offsets in 2^-22 s ticks from a segment base
+    if s.wall_raw.len() == n && n > 0 { s.wall_raw.push(wall) } else {
+        let ti = (wall * TICKS_PER_S).to_i64()
+        if std.f64.to_bits(ti.to_f64() / TICKS_PER_S) != std.f64.to_bits(wall) { s.wall_to_raw(); s.wall_raw.push(wall) } else {
+            let m = s.wall_segs.len()
+            if m > 0 && ti >= s.wall_segs[m - 1].base && ti - s.wall_segs[m - 1].base <= 4294967295 {
+                s.wall_ticks.push((ti - s.wall_segs[m - 1].base).to_u32())
+            } else if m * 4 > n + 64 { s.wall_to_raw(); s.wall_raw.push(wall) } else {
+                s.wall_segs.push(WallSeg { at: n, base: ti })
+                s.wall_ticks.push(0u32)
+            }
+        }
+    }
+    s.vals.push(val)
+    s.rev += 1
+}
+@inline(never) @overflow(wrap)
+fn Series.push_step_slow(mut s: Series, n: u64, step: i64) {
+    let m = s.step_segs.len()
+    if m > 0 && n - s.step_segs[m - 1].at == 1 {
+        let stride = step - s.step_segs[m - 1].first
+        s.step_segs[m - 1].stride = stride
+        s.next_step = step + stride
+    } else { s.step_segs.push(StepSeg { at: n, first: step, stride: 0 }); s.next_step = step }
+}
+@inline(never)
+fn Series.wall_to_raw(mut s: Series) {
+    let out: Vec<f64> = Vec.with_capacity(s.wall_ticks.len() + 1)
+    let k: u64 = 0
+    for i in 0..s.wall_ticks.len() {
+        while k + 1 < s.wall_segs.len() && s.wall_segs[k + 1].at <= i { k += 1 }
+        out.push((s.wall_segs[k].base + s.wall_ticks[i].to_i64()).to_f64() / TICKS_PER_S)
+    }
+    s.wall_raw = move out
+    s.wall_ticks = []
+    s.wall_segs = []
+}
+pub struct RunData {
+    pub tag_ix: Map<Vec<u8>, u32> = Map.new()
+    pub tags: Vec<Vec<u8>> = []
+    pub series: Vec<Series> = []
+    /// `follow[t]`: the tag seen after `t` last time; logs repeat, so this skips the hash.
+    pub follow: Vec<u32> = []
+    pub prev: u32 = 0u32
+    pub bytes: u64 = 0, pub records: u64 = 0, pub scalars: u64 = 0, pub corrupt: u64 = 0
+}
+fn RunData.tag(mut d: RunData, name: [u8]) -> u32 {
+    if d.tag_ix.index_of_slice_opt(name) is .Some(slot) { return d.tag_ix.values_view()[slot] }
+    let ix = d.tags.len().to_u32()
+    d.tags.push(name.to_vec())
+    d.tag_ix.insert(name.to_vec(), ix)
+    d.series.push(Series {})
+    d.follow.push(0u32)
+    ix
+}
+@inline
+fn RunData.tag_hint(mut d: RunData, name: [u8]) -> u32 {
+    if d.tags.len() > 0 {
+        let g = d.follow[d.prev.to_u64()]
+        if d.tags[g.to_u64()].view_of() == name { d.prev = g; return g }
+    }
+    let t = d.tag(name)
+    d.follow[d.prev.to_u64()] = t
+    d.prev = t
+    t
+}
+namespace ing
+
+@inline(always) @overflow(wrap)
+fn mask(c: u32) -> u32 { ((c >> 15u32) | (c << 17u32)) + 0xa282ead8u32 }
+
+/// Varint at `p`: (value, next) with next == 0 on error.
+@inline(always) @overflow(wrap)
+fn varint(b: [u8], p: u64, e: u64) -> (u64, u64) {
+    if p < e && b[p] < 128u8 { return (b[p].to_u64(), p + 1) }
+    varint_slow(b, p, e)
+}
+@inline(never) @overflow(wrap)
+fn varint_slow(b: [u8], p: u64, e: u64) -> (u64, u64) {
+    let v: u64 = 0
+    let s: u64 = 0
+    let q = p
+    while q < e && s < 70 {
+        let c = b[q].to_u64()
+        v = v | ((c & 127) << s)
+        q += 1
+        if c < 128 { return (v, q) }
+        s += 7
+    }
+    (0, 0)
+}
+/// Skips one field of wire type `wt`; 0 on error.
+@inline(always) @overflow(wrap)
+fn skip(b: [u8], wt: u64, p: u64, e: u64) -> u64 {
+    if wt == 0 { let (_, q) = varint(b, p, e); return q }
+    if wt == 1 { return if e - p >= 8 { p + 8 } else { 0 } }
+    if wt == 5 { return if e - p >= 4 { p + 4 } else { 0 } }
+    if wt == 2 { let (n, q) = varint(b, p, e); return if q != 0 && n <= e - q { q + n } else { 0 } }
+    0
+}
+@overflow(wrap)
+fn hand_event(mut d: RunData, b: [u8], p0: u64, e: u64) -> bool {
+    let wall: f64 = 0.0
+    let step: i64 = 0
+    let s0: u64 = 0
+    let s1: u64 = 0
+    let p = p0
+    while p < e {
+        let (k, q) = varint(b, p, e)
+        if q == 0 { return false }
+        if k == 9 { if e - q < 8 { return false }; wall = std.f64.from_bits(std.bytes.load_u64_le(b, q)); p = q + 8 }
+        else if k == 16 { let (v, r) = varint(b, q, e); if r == 0 { return false }; step = v.to_i64(); p = r }
+        else if k == 42 { let (n, r) = varint(b, q, e); if r == 0 || n > e - r { return false }; s0 = r; s1 = r + n; p = s1 }
+        else { p = skip(b, k & 7, q, e); if p == 0 { return false } }
+    }
+    p = s0
+    while p < s1 {
+        let (k, q) = varint(b, p, s1)
+        if q == 0 { return false }
+        if k != 10 { p = skip(b, k & 7, q, s1); if p == 0 { return false }; continue }
+        let (n, r) = varint(b, q, s1)
+        if r == 0 || n > s1 - r { return false }
+        let ve = r + n
+        let t0: u64 = 0
+        let t1: u64 = 0
+        let has = false
+        let val: f32 = 0.0
+        let z = r
+        while z < ve {
+            let (k2, q2) = varint(b, z, ve)
+            if q2 == 0 { return false }
+            if k2 == 10 { let (m, r2) = varint(b, q2, ve); if r2 == 0 || m > ve - r2 { return false }; t0 = r2; t1 = r2 + m; z = t1 }
+            else if k2 == 21 { if ve - q2 < 4 { return false }; val = std.f32.from_bits(std.bytes.load_u32_le(b, q2)); has = true; z = q2 + 4 }
+            else { z = skip(b, k2 & 7, q2, ve); if z == 0 { return false } }
+        }
+        if has { let t = d.tag_hint(b[t0..t1]); d.series[t.to_u64()].push(step, wall, val); d.scalars += 1 }
+        p = ve
+    }
+    true
+}
+/// One feed over complete records; returns bytes consumed.
+@overflow(wrap)
+fn feed(mut d: RunData, b: [u8], crc: bool) -> u64 {
+    let p: u64 = 0
+    let n = b.len()
+    while n - p >= 12 {
+        let len = std.bytes.load_u64_le(b, p)
+        if mask(std.hash.crc32c(b[p..p + 8])) != std.bytes.load_u32_le(b, p + 8) { d.corrupt += 1; return n }
+        if len > n - p - 12 || n - p - 12 - len < 4 { break }
+        let s = p + 12
+        if crc && mask(std.hash.crc32c(b[s..s + len])) != std.bytes.load_u32_le(b, s + len) { d.corrupt += 1; return n }
+        if !hand_event(mut d, b, s, s + len) { d.corrupt += 1; return n }
+        d.records += 1
+        p = s + len + 4
+    }
+    p
+}
+fn load(path: str, chunk: u64, crc: bool) -> RunData needs { std.sys.Fs } {
+    let d = RunData {}
+    try {
+        for f in std.sys.Fs.list(path)? {
+            let fd = std.sys.Fs.open(std.path.join(path, f.name), .Read)?
+            defer { try { std.sys.Fs.close(move fd)? } catch { _ => {} } }
+            let buf = std.bytes.Bytes.with_capacity(chunk + 65536)
+            let at: u64 = 0
+            while true {
+                let got = std.sys.Fs.read_at(fd, at, chunk, mut buf)?
+                if got == 0 { break }
+                at += got
+                let used = feed(mut d, buf.view_of(), crc)
+                let rest = buf.len() - used
+                let tail: Vec<u8> = buf.view_of()[used..used + rest].to_vec()
+                buf.clear()
+                buf.push_bytes(tail)
+            }
+            d.bytes += at
+        }
+    } catch { _ => { d.corrupt += 1 } }
+    d
+}
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let a = std.os.args()
+        let root = a[0]
+        let workers = std.num.parse_u64(a[1]) ?? 1
+        let chunk = (std.num.parse_u64(a[2]) ?? 256) * 1024
+        let crc = a[3] == "crc"
+        let t0 = std.perf.now_ns()
+        let names: Vec<str> = []
+        for e in std.sys.Fs.list(root) ?? [] { names.push(std.path.join(root, e.name)) }
+        let all = std.tasks.for_n_bounded(names.len(), workers) { i => load(names[i], chunk, crc) }
+        let t1 = std.perf.now_ns()
+        let pts: u64 = 0
+        let by: u64 = 0
+        let bad: u64 = 0
+        let segs: u64 = 0
+        let raw: u64 = 0
+        for d in all { pts += d.scalars; by += d.bytes; bad += d.corrupt; for s in d.series { segs += s.step_segs.len() + s.wall_segs.len(); raw += s.wall_raw.len() } }
+        let ms = (t1 - t0) / 1000
+        std.sys.Stdio.eprintln("w=${workers} chunk=${chunk / 1024}K crc=${crc}: ${ms} us, ${pts} pts, ${by / ms} MB/s, ${pts / ms} Mpts/s, bad ${bad}, segs ${segs}, raw ${raw}, rss ${(std.perf.peak_rss_bytes() ?? 0) / 1048576} MB")
+        0u8
+    }
+}

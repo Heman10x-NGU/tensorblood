@@ -1,0 +1,4 @@
+namespace tb_core
+// STUB(T1A)
+pub fn tf_mask(crc: u32) -> u32 { crc }
+pub fn tfevents_feed(mut _d: RunData, _buf: [u8], _crc: Crc) -> Feed { Feed { consumed: 0, status: .NeedMore } }
