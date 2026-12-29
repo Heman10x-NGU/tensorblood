@@ -1,3 +1,394 @@
+/// Entry point, the window loop, and `--render-png`. Rules: docs/SYSTEM_DESIGN.md sections 5.1, 6.1, 6.2 and 6.4.
 namespace tensorblood
-// STUB(T1G)
-pub fn main() -> u8 { 0u8 }
+
+const mn_NODES: u64 = 1024
+const mn_MS: u64 = 1000000
+/// How long the charts must hold still before the raw values come back behind the lines.
+const mn_SETTLE_NS: u64 = 150000000
+const mn_TAIL_NS: u64 = 250000000
+const mn_SCAN_NS: u64 = 2000000000
+/// A text file this quiet has written its last line, even without a line break.
+const mn_QUIET_NS: i64 = 2000000000
+/// Bytes parsed per frame, so reading never holds up input.
+const mn_TAIL_BYTES: u64 = 262144
+
+/// What the message handler reaches: the app, and whether its messages made the charts out of date.
+struct mn_Ui { app: App = App {}, stale: bool = false }
+
+/// From the window to the scout. `eof`: an unterminated last line is complete.
+@derive(Copy)
+enum mn_Ask { Watch, Load { run: tb_core.RunId, eof: bool } }
+
+/// From the scout to the window: a new run, or a known one loaded again.
+struct mn_News { name: str, load: RunLoad }
+
+/// Live state of one run: a reload is on its way, or a last line was already finished at this `mtime_ns`.
+struct mn_Live { asked: bool = false, closed_ns: i64 = -1 }
+
+/// One pass over all runs takes as many frames as the byte budget needs, then rests until `due`.
+struct mn_Tail { live: Vec<mn_Live> = [], at: u64 = 0, more: bool = false, busy: bool = false, due: u64 = 0 }
+
+fn mn_say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("tensorblood: $s") }
+
+/// Files that could not be read or hold broken records. Never silent.
+fn mn_report(files: Vec<FileCursor>) needs { std.sys.Stdio } {
+    for f in files { if f.corrupt { mn_say("unreadable or corrupt: ${f.path}") } }
+}
+
+/// `RunId` and color follow the sorted order of `dirs`, whatever order loading finishes in.
+fn mn_reserve(mut a: App, name: str) {
+    let _ = a.store.reserve_run(name)
+    a.files.push([])
+}
+
+/// Puts loaded data in place of what the run had, together with its cursors. New runs meet the filter here too.
+fn mn_accept(mut a: App, move l: RunLoad) needs { std.sys.Stdio } {
+    let RunLoad { run, data, files } = move l
+    mn_report(files)
+    a.store.fill(run, move data)
+    a.files[run.ix.to_u64()] = move files
+    if !a.filter.is_empty() { a.filter_ok = a.store.filter(a.filter) }
+}
+
+fn mn_load(mut a: App, dirs: Vec<RunDir>, o: Opts) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    for d in dirs {
+        if d.files.is_empty() { mn_say("unreadable directory: ${d.path}") }
+        mn_reserve(mut a, d.name)
+    }
+    for l in move load_sync(dirs, o.crc, o.workers) { mn_accept(mut a, move l) }
+}
+
+/// Device pixels per point. Real screens use quarter steps, so a size that is mid-change cannot invent a new scale.
+fn mn_scale(sh: ui.Window, w: f32) -> f32 needs { ui.WindowHost } {
+    let px = sh.pixel_size()
+    if px.w == 0u32 || !(w > 0.0) { return 1.0 }
+    std.f32.max(std.f32.round(px.w.to_f32() / w * 4.0) / 4.0, 0.25)
+}
+
+fn mn_draw(u: mn_Ui, mut v: ui.View<Msg>) { draw(u.app, mut v) }
+
+fn mn_on(mut u: mn_Ui, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    if m is .FilterFocus { cmds.focus(filter_field_id()) }
+    if u.app.apply(move m) { u.stale = true }
+    move cmds
+}
+
+// `--render-png`
+
+/// Nearest-rank percentile of `v`, in whole microseconds.
+fn mn_pct(mut v: Vec<u64>, q: u64) -> u64 {
+    v.sort()
+    v[std.num.max((v.len() * q + 99) / 100, 1) - 1] / 1000
+}
+
+/// A pointer that swings back and forth, one step per frame, so two frames in a row never show the same x range.
+fn mn_swing(f: u64) -> f32 { if f % 20 < 10 { (f % 20).to_f32() } else { (20 - f % 20).to_f32() } }
+
+/// Everything is loaded first; then `frames` frames are drawn, uploaded, and finished on the GPU.
+fn mn_render(o: Opts, dirs: Vec<RunDir>, png: str, frames: u64, sweep: bool) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let a = App {}
+    mn_load(mut a, dirs, o)
+    let sh = ui.Window.open(o.width, o.height, "tensorblood", .Dark, ui.SurfaceMode.Headless {})
+    if !sh.is_open() || !sh.has_cap(ui.CAP_EXTERNAL_TEX) { mn_say("no usable GPU window"); return 4u8 }
+    defer sh.close()
+    let w = ui.Scene.open<Msg>(mn_NODES, o.width, o.height)
+    a.win_w = o.width
+    a.win_h = o.height
+    let px = sh.pixel_size()
+    let scale = mn_scale(sh, o.width)
+    let c = Charts {}
+    let all: Vec<u64> = []
+    let raster: Vec<u64> = []
+    let upload: Vec<u64> = []
+    let present: Vec<u64> = []
+    a.relayout()
+    // The sweep pans with the same messages as a hand on the mouse.
+    let step = if a.tiles.len() > 0 { a.tiles[0].w * 0.01 } else { 0.0f32 }
+    if sweep { let _ = a.apply(.DragStart { tile: 0u32, x: 0.0, y: 0.0, pan: true }) }
+    for f in 0..frames {
+        let t0 = std.perf.now_ns()
+        let r0 = c.raster_ns
+        let u0 = c.upload_ns
+        if sweep { let _ = a.apply(.DragMove { tile: 0u32, x: mn_swing(f + 1) * step, y: 0.0 }) }
+        a.relayout()
+        c.render(mut a, mut sh, scale, true)
+        if c.failed > 0 { mn_say("the GPU refused a chart texture"); return 5u8 }
+        let t1 = std.perf.now_ns()
+        w.invalidate()
+        let kind = w.step_host_with(a, mut sh, draw)
+        if sh.present_offscreen(mut w, kind, false) == 0 { mn_say("frame $f failed"); return 5u8 }
+        let t2 = std.perf.now_ns()
+        raster.push(c.raster_ns - r0)
+        upload.push(c.upload_ns - u0)
+        present.push(t2 - t1)
+        all.push(t2 - t0)
+        a.frame_us = (t2 - t0) / 1000
+    }
+    if !sh.screenshot(png) { mn_say("cannot write $png"); return 5u8 }
+    let line = "{\"px_w\":${px.w},\"px_h\":${px.h},\"charts\":${a.tiles.len()},\"curves\":${c.curves},\"points\":${c.points},\"frames\":$frames,\"frame_us\":{\"p50\":${mn_pct(mut all, 50)},\"p95\":${mn_pct(mut all, 95)},\"p99\":${mn_pct(mut all, 99)},\"max\":${mn_pct(mut all, 100)}},\"stage_us\":{\"raster\":${mn_pct(mut raster, 50)},\"upload\":${mn_pct(mut upload, 50)},\"present\":${mn_pct(mut present, 50)}}}\n"
+    try { std.sys.Stdio.write_out(line)?; 0u8 } catch { std.sys.IoError { kind, .. } => { mn_say("cannot write the result: ${kind.message()}"); 1u8 } }
+}
+
+// Window mode
+
+/// Loads runs again when asked, and every 2 s looks for new runs and new files. Ends when `ask` or `news` closes.
+fn mn_scout(ask: std.sync.Channel<mn_Ask>, news: std.sync.Channel<mn_News>, o: Opts, dirs: Vec<RunDir>) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let known: Vec<RunDir> = []
+    let ids: Map<str, u64> = Map.new()
+    for d in dirs {
+        ids.insert(d.name.clone(), known.len())
+        known.push(d.clone())
+    }
+    // Nothing is scanned before the first load is complete, or an older snapshot could land on a newer one.
+    let due = std.u64.MAX
+    let lost = false
+    while !news.is_closed() {
+        let now = std.perf.now_ns()
+        match ask.recv_timeout(std.num.min(due - std.num.min(due, now), mn_SCAN_NS)) {
+            .Ok(m) => {
+                match m {
+                    .Watch => { due = std.perf.now_ns() }
+                    .Load { run, eof } => { if !mn_send(news, known[run.ix.to_u64()], run, o.crc, eof) { return } }
+                }
+                continue
+            }
+            .Err(.Closed) => return
+            .Err(.Timeout) => {}
+        }
+        if std.perf.now_ns() < due { continue }
+        try {
+            let found = discover(o.dir)?
+            lost = false
+            for d in move found {
+                let i = ids.lookup(d.name) ?? known.len()
+                if i < known.len() && known[i].files == d.files { continue }
+                if i == known.len() { ids.insert(d.name.clone(), i) }
+                // A new file can sort before files already read, so the whole run is read again, in order.
+                if !mn_send(news, d, tb_core.RunId { ix: i.to_u32() }, o.crc, false) { return }
+                if i == known.len() { known.push(move d) } else { known[i] = move d }
+            }
+        } catch {
+            std.sys.IoError { kind, path } => {
+                if !lost { mn_say("cannot read $path: ${kind.message()}") }
+                lost = true
+            }
+        }
+        due = std.perf.now_ns() + mn_SCAN_NS
+    }
+}
+
+/// False once the window is gone.
+fn mn_send(news: std.sync.Channel<mn_News>, d: RunDir, run: tb_core.RunId, crc: tb_core.Crc, eof: bool) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    let load = ld_run(run, d, crc, eof)
+    // A cancelled load is incomplete.
+    if std.tasks.scope_cancelled() { return false }
+    news.send(mn_News { name: d.name.clone(), load: move load }).is_ok()
+}
+
+/// The newest change among text files that end in a finished but unterminated line, or `.None`.
+fn mn_unfinished(files: Vec<FileCursor>, wall_ns: i64) -> Option<i64> {
+    let last: Option<i64> = .None
+    for f in files {
+        if !(f.kind is .Jsonl || f.kind is .Csv) || f.corrupt || f.off >= f.len || f.mtime_ns > wall_ns - mn_QUIET_NS { continue }
+        if last is .Some(t) && t >= f.mtime_ns { continue }
+        last = .Some(f.mtime_ns)
+    }
+    last
+}
+
+/// Reads up to `mn_TAIL_BYTES` of what was appended. True when anything on screen may have changed.
+fn mn_tail(mut a: App, mut t: mn_Tail, ask: std.sync.Channel<mn_Ask>, crc: tb_core.Crc, now: u64, wall_ns: i64) -> bool needs { std.sys.Fs } {
+    if !t.busy {
+        if now < t.due { return false }
+        t.busy = true
+        t.more = false
+        t.at = 0
+    }
+    while t.live.len() < a.store.runs.len() { t.live.push(mn_Live {}) }
+    let left = mn_TAIL_BYTES
+    let changed = false
+    while t.at < a.store.runs.len() && left > 0 {
+        let i = t.at
+        t.at += 1
+        if t.live[i].asked || !a.store.runs[i].loaded { continue }
+        let run = tb_core.RunId { ix: i.to_u32() }
+        let before = a.store.runs[i].data.stats
+        let got = tail_run(mut a.files[i], mut a.store.runs[i].data, crc, left)
+        left -= std.num.min(left, got.bytes)
+        if got.more { t.more = true }
+        if got.reset {
+            t.live[i].asked = true
+            let _ = ask.send(.Load { run, eof: false })
+        } else if mn_unfinished(a.files[i], wall_ns) is .Some(m) && m != t.live[i].closed_ns {
+            t.live[i].closed_ns = m
+            t.live[i].asked = true
+            let _ = ask.send(.Load { run, eof: true })
+        }
+        if a.store.runs[i].data.stats != before {
+            a.store.sync_tags(run)
+            changed = true
+        }
+    }
+    if t.at >= a.store.runs.len() {
+        t.busy = t.more
+        t.more = false
+        t.at = 0
+        t.due = now + mn_TAIL_NS
+    }
+    changed
+}
+
+/// The window loop between two frames.
+struct mn_Loop {
+    ui: mn_Ui
+    w: ui.Scene<Msg>
+    ev: buf<ui.engine.HostEvent>
+    charts: Charts = Charts {}
+    tail: mn_Tail = mn_Tail {}
+    scale: f32 = 0.0
+    /// The first load is complete, and the scout is looking for more.
+    watching: bool = false
+    /// When the picture last moved under the user's hand; 0 is never.
+    moved: u64 = 0
+    wait: u64 = 1
+}
+
+/// Reserves every run up front, so the list is complete before anything is loaded.
+fn mn_start(o: Opts, dirs: Vec<RunDir>) -> mn_Loop needs { std.sys.Stdio } {
+    let a = App { win_w: o.width, win_h: o.height, loading: dirs.len() }
+    for d in dirs {
+        if d.files.is_empty() { mn_say("unreadable directory: ${d.path}") }
+        mn_reserve(mut a, d.name)
+    }
+    let ev = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    mn_Loop { ui: mn_Ui { app: move a, stale: true }, w: ui.Scene.open<Msg>(mn_NODES, o.width, o.height), ev: move ev }
+}
+
+/// Moves finished loads into the store. True when there were any.
+fn mn_receive(mut l: mn_Loop, loads: std.sync.Channel<RunLoad>, ask: std.sync.Channel<mn_Ask>, news: std.sync.Channel<mn_News>) -> bool needs { std.sys.Stdio } {
+    let fresh = false
+    while l.ui.app.loading > 0 {
+        let got = loads.try_recv()
+        let x = match move got { .Ok(x) => move x, .Err(_) => break }
+        mn_accept(mut l.ui.app, move x)
+        l.ui.app.loading -= 1
+        fresh = true
+    }
+    if l.ui.app.loading == 0 && !l.watching {
+        l.watching = true
+        let _ = ask.send(.Watch)
+        // The view stops saying LOADING, also when there was nothing to load.
+        fresh = true
+    }
+    while true {
+        let got = news.try_recv()
+        let n = match move got { .Ok(x) => move x, .Err(_) => break }
+        let mn_News { name, load } = move n
+        let i = load.run.ix.to_u64()
+        if i == l.ui.app.store.runs.len() { mn_reserve(mut l.ui.app, name) }
+        mn_accept(mut l.ui.app, move load)
+        if i < l.tail.live.len() { l.tail.live[i].asked = false }
+        fresh = true
+    }
+    fresh
+}
+
+/// One turn: input, new data, charts, frame. The exit code once the window is done: 0, or 5 when the GPU refuses a texture.
+fn mn_turn(mut l: mn_Loop, mut sh: ui.Window, o: Opts, loads: std.sync.Channel<RunLoad>, ask: std.sync.Channel<mn_Ask>, news: std.sync.Channel<mn_News>) -> Option<u8> needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let was = (l.ui.app.smooth, l.ui.app.zoom_x, l.ui.app.zoom_y)
+    let open = {
+        let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut l.ev, 0u64, 32u64)
+        sh.poll_inputs_with(l.wait, mut into, mut l.w, mut l.ui, ui.OutlineText {}, mn_draw, mn_on)
+    }
+    if !open || l.ui.app.quit { return .Some(0u8) }
+    let t0 = std.perf.now_ns()
+    if was != (l.ui.app.smooth, l.ui.app.zoom_x, l.ui.app.zoom_y) { l.moved = t0 }
+
+    let fresh = mn_receive(mut l, loads, ask, news)
+    if l.watching && mn_tail(mut l.ui.app, mut l.tail, ask, o.crc, t0, std.time.wall_ns()) { fresh = true }
+    let vp = l.w.vp()
+    let scale = mn_scale(sh, vp.w)
+    if vp.w != l.ui.app.win_w || vp.h != l.ui.app.win_h || scale != l.scale {
+        l.ui.app.win_w = vp.w
+        l.ui.app.win_h = vp.h
+        l.scale = scale
+        fresh = true
+    }
+
+    let rest = if l.moved == 0 { 0u64 } else { mn_SETTLE_NS - std.num.min(t0 - l.moved, mn_SETTLE_NS) }
+    if fresh || l.ui.stale || (l.charts.bare && rest == 0 && l.ui.app.drag is .None) {
+        l.ui.app.relayout()
+        l.charts.render(mut l.ui.app, mut sh, l.scale, rest == 0)
+        if l.charts.failed > 0 { mn_say("the GPU refused a chart texture"); return .Some(5u8) }
+        l.ui.stale = false
+        l.w.invalidate()
+    }
+    let kind = l.w.step_host_with(l.ui, mut sh, mn_draw)
+    if !(kind is ui.engine.FrameKind.Idle) {
+        // 0 only means that no screen buffer was free, as for a covered window. The host keeps the frame for the next present.
+        let _ = sh.present(mut l.w, kind, l.w.wants_frame())
+        l.ui.app.frame_us = (std.perf.now_ns() - t0) / 1000
+    }
+
+    l.wait = if l.ui.app.loading > 0 || l.tail.busy || l.w.wants_frame_now() { 1 } else { 100 }
+    if l.charts.bare && rest > 0 { l.wait = std.num.min(l.wait, rest / mn_MS + 1) }
+    if l.w.next_deadline_ns() is .Some(at) {
+        let now = std.perf.now_ns()
+        l.wait = std.num.min(l.wait, (std.num.max(at, now) - now) / mn_MS + 1)
+    }
+    .None
+}
+
+/// Opens at once and fills in as runs arrive.
+fn mn_session(mut sh: ui.Window, o: Opts, dirs: Vec<RunDir>) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let l = mn_start(o, dirs)
+    let loads: std.sync.Channel<RunLoad> = std.sync.Channel.new(64)
+    let ask: std.sync.Channel<mn_Ask> = std.sync.Channel.new(0)
+    let news: std.sync.Channel<mn_News> = std.sync.Channel.new(4)
+    let code = 0u8
+    scope {
+        let loader = fork { load_all(loads, dirs, o.crc, o.workers) }
+        let scout = fork { mn_scout(ask, news, o, dirs) }
+        loop { if mn_turn(mut l, mut sh, o, loads, ask, news) is .Some(n) { code = n; break } }
+        // Closing first wakes a task that waits on a full channel.
+        loads.close()
+        ask.close()
+        news.close()
+        std.tasks.Task.cancel(move loader)
+        std.tasks.Task.cancel(move scout)
+    }
+    std.sync.Channel.release(move loads)
+    std.sync.Channel.release(move ask)
+    std.sync.Channel.release(move news)
+    code
+}
+
+fn mn_window(o: Opts, dirs: Vec<RunDir>) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let sh = ui.Window.open(o.width, o.height, "tensorblood", .Dark, ui.SurfaceMode.Standard {})
+    if !sh.is_open() || !sh.has_cap(ui.CAP_EXTERNAL_TEX) { mn_say("no usable GPU window"); return 4u8 }
+    defer sh.close()
+    mn_session(mut sh, o, dirs)
+}
+
+fn mn_run(args: [str]) -> u8 needs { ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let o = try {
+        let o = parse_args(args)?
+        cl_check_env(o)?
+        move o
+    } catch { Usage { msg } => { mn_say(msg); return 2u8 } }
+    if o.mode is .Bench { return bench(o) }
+    let dirs = try { discover(o.dir)? } catch {
+        std.sys.IoError { kind, path } => { mn_say("cannot read $path: ${kind.message()}"); return 3u8 }
+    }
+    if o.mode is .DumpSummary {
+        let a = App {}
+        mn_load(mut a, dirs, o)
+        dump_summary(a.store)
+        return 0u8
+    }
+    if o.mode is .Render { png, frames, sweep } { mn_render(o, dirs, png, frames, sweep) } else { mn_window(o, dirs) }
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks } { mn_run(std.os.args()) }
+}

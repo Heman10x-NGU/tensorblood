@@ -1,2 +1,239 @@
+/// Turns `App` into chart textures: which charts are out of date, their curves, pixels, and uploads.
+/// Rules: docs/SYSTEM_DESIGN.md section 6.3.
 namespace tensorblood
-// STUB(T1G)
+
+const ch_BG: u32 = 0x0A0A0Au32
+const ch_GRID: u32 = 0x262626u32
+
+/// One run as a chart last drew it.
+@derive(Copy, Eq)
+struct ch_Seen { run: tb_core.RunId, rev: u64 }
+
+/// Everything the pixels of a chart depend on, except ghosts. `vp` is what `relayout` asked for, before the y fit.
+struct ch_Key { tag: tb_core.TagId, vp: tb_core.Viewport, w: u32, h: u32, smooth: f32, runs: Vec<ch_Seen> }
+
+/// One `ui.ExternalSlot`: its pixels, its curves with their cached smoothing, and what they were made from.
+struct ch_Slot {
+    tile: tb_core.Tile = tb_core.Tile {}
+    curves: Vec<tb_core.Curve> = []
+    key: Option<ch_Key> = .None
+    /// `key.vp` with its y range filled in.
+    fit: tb_core.Viewport = tb_core.Viewport { x0: 0.0, x1: 0.0, y0: 0.0, y1: 0.0 }
+    ghosts: bool = false
+    /// The texture holds `tile`.
+    ready: bool = false
+    /// The run under the pointer when this chart was last drawn at rest. It is drawn on top.
+    hot: Option<tb_core.RunId> = .None
+}
+
+/// The charts on screen, by slot. The counters only grow, so a caller compares them before and after.
+pub struct Charts {
+    priv slots: Vec<ch_Slot> = []
+    pub uploads: u64 = 0
+    /// Uploads the host refused. Any is fatal.
+    pub failed: u64 = 0
+    /// Curves on the visible charts, and their points.
+    pub curves: u64 = 0
+    pub points: u64 = 0
+    /// A visible chart was drawn without the raw values it should show. Render again once things hold still.
+    pub bare: bool = false
+    /// Time in `upload_external`, and the rest of `render`.
+    pub upload_ns: u64 = 0
+    pub raster_ns: u64 = 0
+}
+
+/// A chart on its way to the rasterizer or back. `k` counts the dirty charts.
+struct ch_Job { k: u64, tile: tb_core.Tile }
+
+/// One dirty chart, ready to paint. Its curves are `from..to` of the shared list.
+struct ch_Work { slot: u64, from: u64 = 0, to: u64 = 0, front: Vec<u32> = [], paint: tb_core.Paint = tb_core.Paint { bg: ch_BG, grid: ch_GRID, y_top: 0.0, y_per_px: 1.0 } }
+
+/// The shown runs that have `tag`, in run order.
+fn ch_runs(s: tb_core.RunStore, tag: tb_core.TagId, mut points: u64) -> Vec<ch_Seen> {
+    let out: Vec<ch_Seen> = []
+    for i in 0..s.runs.len() {
+        let run = tb_core.RunId { ix: i.to_u32() }
+        if !s.shown(run) { continue }
+        let .Some(l) = s.series_ix(run, tag) else { continue }
+        points += s.runs[i].data.series[l].len()
+        out.push(ch_Seen { run, rev: s.runs[i].data.series[l].rev })
+    }
+    out
+}
+
+fn ch_auto_y(vp: tb_core.Viewport) -> bool { !(vp.y0 < vp.y1) || (vp.yscale is .Log10 && !(vp.y0 > 0.0)) }
+
+/// `vp` may already hold the fitted range, when nothing called `relayout` since the last `render`.
+fn ch_same(s: ch_Slot, k: ch_Key) -> bool {
+    let .Some(old) = s.key else { return false }
+    old.tag == k.tag && (old.vp == k.vp || s.fit == k.vp) && old.w == k.w && old.h == k.h && old.smooth == k.smooth && old.runs == k.runs
+}
+
+/// The curves for `k`, reusing the smoothing of runs that were on this chart before. Both lists are in run order.
+fn ch_curves(move old: Vec<tb_core.Curve>, same_tag: bool, k: ch_Key, plot: u32, mut out: Vec<tb_core.Curve>) {
+    let i: u64 = 0
+    for c in move old {
+        while i < k.runs.len() && k.runs[i].run.ix < c.run.ix {
+            out.push(ch_new(k.runs[i].run, plot))
+            i += 1
+        }
+        if i == k.runs.len() || k.runs[i].run != c.run { continue }
+        c.plot = plot
+        // The cache is keyed by `rev`, which another tag of the same run can share.
+        if !same_tag { c.smooth_rev = 0 }
+        out.push(move c)
+        i += 1
+    }
+    while i < k.runs.len() {
+        out.push(ch_new(k.runs[i].run, plot))
+        i += 1
+    }
+}
+
+fn ch_new(run: tb_core.RunId, plot: u32) -> tb_core.Curve {
+    tb_core.Curve { plot, run, rgb: tb_core.PALETTE[run.ix.to_u64() % tb_core.PALETTE.len()] }
+}
+
+/// Grid lines at exactly the ticks that `view.blood` labels, in pixels.
+fn ch_paint(vp: tb_core.Viewport, r: TileRect, w: u32, h: u32, scale: f32, ghosts: bool) -> tb_core.Paint {
+    let log = vp.yscale is .Log10
+    let top = if log { std.f64.log10(vp.y1) } else { vp.y1 }
+    let low = if log { std.f64.log10(vp.y0) } else { vp.y0 }
+    let p = tb_core.Paint { bg: ch_BG, grid: ch_GRID, y_top: top, y_per_px: (top - low) / h.to_f64(), half_width: std.f32.max(scale * 0.5, 0.75), ghosts }
+    let (nx, ny) = tick_budget(r)
+    let at: Vec<f64> = []
+    tb_core.ticks(vp.x0, vp.x1, nx, .Linear, mut at)
+    for x in at { if tb_core.to_px(vp, w, h, x, vp.y0) is .Some(q) { p.grid_x.push(ch_inside(q.x, w)) } }
+    tb_core.ticks(vp.y0, vp.y1, ny, vp.yscale, mut at)
+    for y in at { if tb_core.to_px(vp, w, h, vp.x0, y) is .Some(q) { p.grid_y.push(ch_inside(q.y, h)) } }
+    p
+}
+
+/// A tick on the far edge of the window belongs to the last pixel.
+fn ch_inside(at: f32, n: u32) -> f32 { std.f32.clamp(at, 0.0, n.to_f32() - 1.0) }
+
+/// Indices `from..to`, topmost first: the pointed-at run, then later runs over earlier ones.
+fn ch_front(cs: [tb_core.Curve], from: u64, to: u64, hot: Option<tb_core.RunId>) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(to - from)
+    for i in from..to { if hot == .Some(cs[i].run) { out.push((i - from).to_u32()) } }
+    let i = to
+    while i > from {
+        i -= 1
+        if hot != .Some(cs[i].run) { out.push((i - from).to_u32()) }
+    }
+    out
+}
+
+/// The run nearest to the pointer. Asks the view, so the chart and the tooltip agree.
+fn ch_hot(a: App) -> Option<tb_core.RunId> {
+    let hits = vw_hits(a)
+    if hits.len() > 0 && hits[0].dot { .Some(hits[0].run) } else { .None }
+}
+
+/// Paints the charts one after another, each on every core, and uploads each one while the next is being painted.
+/// Only the calling thread touches the window.
+fn ch_stream(mut c: Charts, mut sh: ui.Window, works: [ch_Work], cs: [tb_core.Curve]) needs { ui.WindowHost, std.tasks.Tasks } {
+    let todo: std.sync.Channel<ch_Job> = std.sync.Channel.new(0)
+    let done: std.sync.Channel<ch_Job> = std.sync.Channel.new(0)
+    for k in 0..works.len() {
+        let tile = std.mem.replace(mut c.slots[works[k].slot].tile, tb_core.Tile {})
+        let _ = todo.send(ch_Job { k, tile: move tile })
+    }
+    todo.close()
+    scope {
+        let painter = fork {
+            while true {
+                let got = try todo.recv()
+                let job = match move got { .Ok(j) => move j, .Err(_) => break }
+                let ch_Job { k, tile } = move job
+                tile.draw(cs[works[k].from..works[k].to], works[k].front, works[k].paint)
+                let _ = done.send(ch_Job { k, tile: move tile })
+            }
+            done.close()
+        }
+        while true {
+            let got = try done.recv()
+            let job = match move got { .Ok(j) => move j, .Err(_) => break }
+            let ch_Job { k, tile } = move job
+            let s = works[k].slot
+            let t0 = std.perf.now_ns()
+            let ok = sh.upload_external(ui.ExternalSlot { raw: (s + 1).to_u32() }, tile.px.view_of(), tile.w.to_u64(), tile.h.to_u64(), .Bgra8)
+            c.upload_ns += std.perf.now_ns() - t0
+            if ok { c.uploads += 1 } else { c.failed += 1 }
+            c.slots[s].ready = ok
+            c.slots[s].tile = move tile
+        }
+        std.tasks.Task.join_ok(move painter)
+    }
+    std.sync.Channel.release(move todo)
+    std.sync.Channel.release(move done)
+}
+
+/// Brings every visible chart up to date and writes the fitted y ranges and `uploaded` back to `a`.
+/// Call it after `App.relayout`, then `invalidate` the scene if `uploads` grew. `scale` is device pixels per point.
+/// `still` is false while the picture keeps changing: raw values are then left out, and `bare` says to come back.
+pub fn Charts.render(mut c: Charts, mut a: App, mut sh: ui.Window, scale: f32, still: bool) needs { ui.WindowHost, std.tasks.Tasks } {
+    let t0 = std.perf.now_ns()
+    let up0 = c.upload_ns
+    let n = std.num.min(a.tiles.len(), a.tile_views.len())
+    // Without smoothing the line is the raw data, so there is nothing to put behind it.
+    let want = a.smooth > 0.0
+    let ghosts = want && still && a.drag is .None
+    while c.slots.len() < n { c.slots.push(ch_Slot {}) }
+    c.curves = 0
+    c.points = 0
+    let works: Vec<ch_Work> = []
+    let plots: Vec<tb_core.Plot> = []
+    let cs: Vec<tb_core.Curve> = []
+    for t in 0..n {
+        let w = std.f32.round(a.tiles[t].w * scale).to_u32()
+        let h = std.f32.round(a.tiles[t].h * scale).to_u32()
+        let runs = ch_runs(a.store, a.tile_tags[t], mut c.points)
+        c.curves += runs.len()
+        let key = ch_Key { tag: a.tile_tags[t], vp: a.tile_views[t], w, h, smooth: a.smooth, runs: move runs }
+        if c.slots[t].ready && ch_same(c.slots[t], key) && (c.slots[t].ghosts || !ghosts) {
+            a.tile_views[t] = c.slots[t].fit
+            continue
+        }
+        let plot = plots.len().to_u32()
+        plots.push(tb_core.Plot { tag: key.tag, vp: key.vp, w, h })
+        let same_tag = c.slots[t].key is .Some(old) && old.tag == key.tag
+        let from = cs.len()
+        let old = std.mem.replace(mut c.slots[t].curves, [])
+        ch_curves(move old, same_tag, key, plot, mut cs)
+        works.push(ch_Work { slot: t, from, to: cs.len() })
+        if !same_tag { c.slots[t].hot = .None }
+        c.slots[t].ghosts = ghosts
+        c.slots[t].ready = false
+        c.slots[t].key = .Some(move key)
+    }
+    if works.len() > 0 {
+        tb_core.curves_update(mut cs, a.store, plots, a.smooth.to_f64(), ghosts)
+        for k in 0..works.len() {
+            let t = works[k].slot
+            let vp = plots[k].vp
+            if ch_auto_y(vp) {
+                let y = tb_core.fit_y(cs.view_of()[works[k].from..works[k].to], k.to_u32(), vp.yscale)
+                vp.y0 = y.0
+                vp.y1 = y.1
+            }
+            c.slots[t].fit = vp
+            a.tile_views[t] = vp
+        }
+        for k in 0..works.len() {
+            let t = works[k].slot
+            // The pointer hides while it drags, so the run on top stays the one it was.
+            if a.drag is .None { c.slots[t].hot = if a.hover is .Some(p) && p.tile.to_u64() == t { ch_hot(a) } else { .None } }
+            works[k].front = ch_front(cs, works[k].from, works[k].to, c.slots[t].hot)
+            works[k].paint = ch_paint(c.slots[t].fit, a.tiles[t], plots[k].w, plots[k].h, scale, ghosts)
+            c.slots[t].tile.resize(plots[k].w, plots[k].h, works[k].to - works[k].from)
+        }
+        ch_stream(mut c, mut sh, works, cs)
+        for v in move cs { c.slots[works[v.plot.to_u64()].slot].curves.push(move v) }
+    }
+    a.uploaded = 0u32
+    while a.uploaded.to_u64() < n && c.slots[a.uploaded.to_u64()].ready { a.uploaded += 1u32 }
+    c.bare = false
+    for t in 0..n { if want && !c.slots[t].ghosts { c.bare = true } }
+    c.raster_ns += (std.perf.now_ns() - t0) - (c.upload_ns - up0)
+}
