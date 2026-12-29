@@ -1,15 +1,134 @@
 namespace tb_core
-// STUB(T1C)
-pub fn RunStore.reserve_run(mut _s: RunStore, _name: str) -> RunId { RunId { ix: 0u32 } }
-pub fn RunStore.fill(mut _s: RunStore, _run: RunId, move _d: RunData) {}
+
+pub fn RunStore.reserve_run(mut s: RunStore, name: str) -> RunId {
+    let id = RunId { ix: s.runs.len().to_u32() }
+    s.runs.push(Run { name: name.clone() })
+    s.rev += 1
+    id
+}
+
+/// Replaces the run's data. Revs keep growing across a reload, so a cache of the old data never looks fresh.
+pub fn RunStore.fill(mut s: RunStore, run: RunId, move d: RunData) {
+    let r = run.ix.to_u64()
+    let base: u64 = 0
+    for i in 0..s.runs[r].data.series.len() { base = std.num.max(base, s.runs[r].data.series[i].rev) }
+    for i in 0..d.series.len() { d.series[i].rev += base }
+    s.runs[r].data = move d
+    s.runs[r].loaded = true
+    s.sync_tags(run)
+}
+
 /// Call after tailing added local tags.
-pub fn RunStore.sync_tags(mut _s: RunStore, _run: RunId) {}
-pub fn RunStore.series_ix(_s: RunStore, _run: RunId, _tag: TagId) -> Option<u64> { .None }
+pub fn RunStore.sync_tags(mut s: RunStore, run: RunId) {
+    let r = run.ix.to_u64()
+    s.runs[r].tag_local.clear()
+    for l in 0..s.runs[r].data.tags.len() {
+        let g = match s.tag_ix.index_of_opt(s.runs[r].data.tags[l]) {
+            .Some(slot) => s.tag_ix.values_view()[slot].to_u64()
+            .None => {
+                let ix = s.tags.len()
+                s.tags.push(s.runs[r].data.tags[l].clone())
+                s.tag_ix.insert(s.runs[r].data.tags[l].clone(), ix.to_u32())
+                ix
+            }
+        }
+        while s.runs[r].tag_local.len() <= g { s.runs[r].tag_local.push(0u32) }
+        s.runs[r].tag_local[g] = (l + 1).to_u32()
+    }
+    s.rev += 1
+}
+
+pub fn RunStore.series_ix(s: RunStore, run: RunId, tag: TagId) -> Option<u64> {
+    let r = run.ix.to_u64()
+    let t = tag.ix.to_u64()
+    // Tags found later by other runs are past the end of this run's table.
+    if r >= s.runs.len() || t >= s.runs[r].tag_local.len() || s.runs[r].tag_local[t] == 0u32 { return .None }
+    .Some(s.runs[r].tag_local[t].to_u64() - 1)
+}
+
 /// False: bad regex, old filter kept.
-pub fn RunStore.filter(mut _s: RunStore, _pattern: str) -> bool { false }
+pub fn RunStore.filter(mut s: RunStore, pattern: str) -> bool {
+    let m = try { regex.Matcher.compile(pattern, regex.CompileOptions { budget: .Runtime })? } catch { regex.Refused { .. } => return false }
+    for i in 0..s.runs.len() { s.runs[i].matched = regex.is_match(m, s.runs[i].name) }
+    s.rev += 1
+    true
+}
+
 /// loaded && visible && matched
-pub fn RunStore.shown(_s: RunStore, _run: RunId) -> bool { false }
+pub fn RunStore.shown(s: RunStore, run: RunId) -> bool {
+    let r = run.ix.to_u64()
+    r < s.runs.len() && s.runs[r].loaded && s.runs[r].visible && s.runs[r].matched
+}
+
+/// NaN equals NaN here: two runs that both logged NaN do not differ.
+priv fn st_same(a: HVal, b: HVal) -> bool {
+    if a is .Num(x) && b is .Num(y) { return x == y || (std.f64.is_nan(x) && std.f64.is_nan(y)) }
+    a == b
+}
+
+/// Where a key was first seen, in how many shown runs, and whether two values disagreed.
+priv struct StKey { run: u64, at: u64, count: u64, differs: bool }
+
 /// Keys whose value differs, or is missing somewhere, across shown runs.
-pub fn RunStore.hparam_diff(_s: RunStore) -> Vec<str> { [] }
+pub fn RunStore.hparam_diff(s: RunStore) -> Vec<str> {
+    let ix: Map<str, u64> = Map.new()
+    let keys: Vec<StKey> = []
+    let shown: u64 = 0
+    for r in 0..s.runs.len() {
+        if !s.shown(RunId { ix: r.to_u32() }) { continue }
+        shown += 1
+        for h in 0..s.runs[r].data.hparams.len() {
+            match ix.index_of_opt(s.runs[r].data.hparams[h].key) {
+                .Some(k) => {
+                    keys[k].count += 1
+                    if !st_same(s.runs[keys[k].run].data.hparams[keys[k].at].val, s.runs[r].data.hparams[h].val) { keys[k].differs = true }
+                }
+                .None => {
+                    ix.insert(s.runs[r].data.hparams[h].key.clone(), keys.len())
+                    keys.push(StKey { run: r, at: h, count: 1, differs: false })
+                }
+            }
+        }
+    }
+    let out: Vec<str> = []
+    for k in 0..keys.len() {
+        if keys[k].differs || keys[k].count < shown { out.push(s.runs[keys[k].run].data.hparams[keys[k].at].key.clone()) }
+    }
+    out
+}
+
+/// Smallest and largest finite x of one series.
+priv fn st_span(s: Series, axis: XAxis) -> Option<(f64, f64)> {
+    let n = s.len()
+    if n == 0 { return .None }
+    if s.sorted_on(axis) {
+        let a = s.x_at(0, axis)
+        let b = s.x_at(n - 1, axis)
+        if std.f64.is_finite(a) && std.f64.is_finite(b) { return .Some((a, b)) }
+    }
+    let xs: Vec<f64> = []
+    s.decode_x(axis, 0, n, mut xs)
+    let lo = std.f64.INFINITY
+    let hi = std.f64.NEG_INFINITY
+    for x in xs {
+        if !std.f64.is_finite(x) { continue }
+        lo = std.f64.min(lo, x)
+        hi = std.f64.max(hi, x)
+    }
+    if lo <= hi { .Some((lo, hi)) } else { .None }
+}
+
 /// Smallest and largest x over the shown runs that have `tag`.
-pub fn RunStore.x_extent(_s: RunStore, _tag: TagId, _axis: XAxis) -> Option<(f64, f64)> { .None }
+pub fn RunStore.x_extent(s: RunStore, tag: TagId, axis: XAxis) -> Option<(f64, f64)> {
+    let lo = std.f64.INFINITY
+    let hi = std.f64.NEG_INFINITY
+    for r in 0..s.runs.len() {
+        let id = RunId { ix: r.to_u32() }
+        if !s.shown(id) { continue }
+        let .Some(l) = s.series_ix(id, tag) else { continue }
+        let .Some(e) = st_span(s.runs[r].data.series[l], axis) else { continue }
+        lo = std.f64.min(lo, e.0)
+        hi = std.f64.max(hi, e.1)
+    }
+    if lo <= hi { .Some((lo, hi)) } else { .None }
+}

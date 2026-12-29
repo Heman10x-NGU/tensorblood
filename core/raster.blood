@@ -1,6 +1,337 @@
 namespace tb_core
-// STUB(T1D)
+
+/// Pixel columns per block. One task paints one block.
+const RS_COLS: u64 = 16
+/// Rows of the mark that shows a NaN or infinity at the bottom of a chart.
+const RS_MARK_ROWS: u64 = 8
+/// `Block.near` holds this many values per run, topmost run first: 16 line spans, then 16 ghost spans
+/// (each a top and a bottom in pixels), the color, and one bit per column that needs a bad-value mark.
+/// Color and bits stay below 2^24, so `f32` holds them exactly.
+const RS_NEAR: u64 = 66
+const RS_GHOSTS: u64 = 32
+const RS_RGB: u64 = 64
+const RS_MARKS: u64 = 65
+
 /// Reallocates only when the size or the run count grows.
-pub fn Tile.resize(mut _t: Tile, _w: u32, _h: u32, _max_runs: u64) {}
+pub fn Tile.resize(mut t: Tile, w: u32, h: u32, max_runs: u64) {
+    t.w = w
+    t.h = h
+    let wide = w.to_u64()
+    let high = h.to_u64()
+    t.px.resize_u8(wide * high * 4, 0u8)
+    let n = if high == 0 { 0u64 } else { (wide + RS_COLS - 1) / RS_COLS }
+    t.blocks.truncate(n)
+    while t.blocks.len() < n { t.blocks.push(Block {}) }
+    for i in 0..n { rs_fit_size(mut t.blocks[i], high) }
+    rs_fit_runs(mut t, max_runs)
+}
+
+fn rs_fit_size(mut b: Block, h: u64) {
+    b.px.resize_u8(RS_COLS * h * 4, 0u8)
+    let words = (h + 63) / 64
+    if b.cov.len() < words { b.cov = Vec.filled(words, 0u64) }
+    let sums = (h + 1) * 4
+    if b.acc.len() < sums { b.acc = Vec.filled(sums, 0u32) }
+}
+
+/// Scratch for `runs` runs. A warm call finds everything large enough and allocates nothing.
+fn rs_fit_runs(mut t: Tile, runs: u64) {
+    for i in 0..t.blocks.len() { rs_fit_block(mut t.blocks[i], runs) }
+    if t.ghost_lut.len() >= (runs + 1) * 2 { return }
+    // For n ghosts: the opacity 1 - 0.78^n divided by n, then the weight 0.78^n of what lies below.
+    let lut: Vec<f32> = Vec.with_capacity((runs + 1) * 2)
+    lut.push(0.0)
+    lut.push(1.0)
+    let rest: f64 = 1.0
+    for n in 1..=runs {
+        rest = rest * 0.78
+        lut.push(((1.0 - rest) / n.to_f64()).to_f32())
+        lut.push(rest.to_f32())
+    }
+    t.ghost_lut = move lut
+}
+
+fn rs_fit_block(mut b: Block, runs: u64) {
+    if b.near.len() < runs * RS_NEAR { b.near = Vec.filled(runs * RS_NEAR, 0.0f32) }
+    // A span has at most two soft ends.
+    b.edges.clear()
+    b.edges.reserve(runs * 2)
+}
+
 /// Draws the whole chart. `front` lists indices into `cs`, topmost first.
-pub fn Tile.draw(mut _t: Tile, _cs: [Curve], _front: [u32], _p: Paint) needs { std.tasks.Tasks } {}
+/// `p.grid_x` and `p.grid_y` are pixel positions; each paints the one column or row that holds it.
+pub fn Tile.draw(mut t: Tile, cs: [Curve], front: [u32], p: Paint) needs { std.tasks.Tasks } {
+    let w = t.w.to_u64()
+    let h = t.h.to_u64()
+    if w == 0 || h == 0 { return }
+    rs_fit_runs(mut t, front.len())
+    let lut: [f32] = t.ghost_lut
+    std.tasks.par_for_chunks_mut(mut t.blocks, 4) { ix, mut c =>
+        for i in 0..c.len() { rs_paint(mut c[i], (ix * 4 + i) * RS_COLS, w, h, cs, front, p, lut) }
+    }
+    let blocks: [Block] = t.blocks
+    std.tasks.par_for_chunks_mut(mut t.px, w * 4 * 64) { ix, mut c => rs_rows(mut c, blocks, ix * 64, w, h) }
+}
+
+/// Top and bottom of column `x` in pixels, clamped to the tile. Nothing to draw unless bottom > top.
+@inline
+fn rs_span(e: Env, x: u64, h: f64, p: Paint) -> (f32, f32) {
+    if x * 2 + 1 >= e.span.len() { return (0.0f32, 0.0f32) }
+    let lo = e.span[x * 2]
+    let hi = e.span[x * 2 + 1]
+    if !(hi >= lo) { return (0.0f32, 0.0f32) }
+    let half = p.half_width.to_f64()
+    let top = (p.y_top - hi.to_f64()) / p.y_per_px - half
+    let bottom = (p.y_top - lo.to_f64()) / p.y_per_px + half
+    (rs_clamp(top, h).to_f32(), rs_clamp(bottom, h).to_f32())
+}
+/// Keeps NaN, which then fails the `bottom > top` test.
+@inline(always)
+fn rs_clamp(v: f64, h: f64) -> f64 { if v < 0.0 { 0.0 } else if v > h { h } else { v } }
+
+/// Bit `i` is set when column `x0 + i` is within one column of a bad value.
+fn rs_mark_bits(bad: [u32], x0: u64) -> u32 {
+    let lo: u64 = 0
+    let hi = bad.len()
+    while lo < hi { let mid = (lo + hi) / 2; if bad[mid].to_u64() + 1 < x0 { lo = mid + 1 } else { hi = mid } }
+    let bits = 0u32
+    while lo < bad.len() && bad[lo].to_u64() <= x0 + RS_COLS {
+        for i in 0..RS_COLS {
+            let x = x0 + i
+            let at = bad[lo].to_u64()
+            if x + 1 >= at && x <= at + 1 { bits = bits | (1u32 << i.to_u32()) }
+        }
+        lo += 1
+    }
+    bits
+}
+
+/// Copies this block's 16 columns of every run next to each other, so painting reads memory in order.
+fn rs_gather(mut near: [f32], x0: u64, n: u64, h: u64, cs: [Curve], front: [u32], p: Paint) {
+    let hf = h.to_f64()
+    for r in 0..front.len() {
+        let c = front[r].to_u64()
+        let at = r * RS_NEAR
+        for i in 0..n {
+            let (a, e) = rs_span(cs[c].line, x0 + i, hf, p)
+            near[at + i * 2] = a
+            near[at + i * 2 + 1] = e
+        }
+        if p.ghosts {
+            for i in 0..n {
+                let (a, e) = rs_span(cs[c].ghost, x0 + i, hf, p)
+                near[at + RS_GHOSTS + i * 2] = a
+                near[at + RS_GHOSTS + i * 2 + 1] = e
+            }
+        }
+        near[at + RS_RGB] = (cs[c].rgb & 0xFFFFFFu32).to_f32()
+        near[at + RS_MARKS] = rs_mark_bits(cs[c].line.bad_x, x0).to_f32()
+    }
+}
+
+/// Opaque vertical fill of rows `[y0, y1)` in one contiguous column.
+@inline(always) @overflow(wrap)
+fn rs_fill(mut px: [u8], base: u64, y0: u64, y1: u64, v: simd<u32, 4>) {
+    let q = base + y0 * 4
+    let e = base + y1 * 4
+    if e - q >= 16 {
+        while q + 16 <= e { std.simd.u32x4.store(v, mut px, q); q += 16 }
+        std.simd.u32x4.store(v, mut px, e - 16)
+    } else {
+        let c = std.simd.u32x4.lane(v, 0)
+        while q < e { rs_put(mut px, q, c); q += 4 }
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn rs_put(mut px: [u8], at: u64, c: u32) {
+    px[at] = c.to_u8()
+    px[at + 1] = (c >> 8u32).to_u8()
+    px[at + 2] = (c >> 16u32).to_u8()
+    px[at + 3] = 255u8
+}
+
+/// The uncovered pixels of rows `[y0, y1)` that fall in word `k` of `cov`.
+@inline(always) @overflow(wrap)
+fn rs_open(cov: [u64], k: u64, y0: u64, y1: u64) -> u64 {
+    let m = ~cov[k]
+    if k == y0 >> 6 { m = m & (~0u64 << (y0 & 63)) }
+    if k == (y1 - 1) >> 6 { m = m & (~0u64 >> (63 - ((y1 - 1) & 63))) }
+    m
+}
+
+/// Fills each run of set bits in `m`, whose bit 0 is row `y`.
+@inline(always) @overflow(wrap)
+fn rs_fill_bits(mut px: [u8], base: u64, y: u64, bits: u64, v: simd<u32, 4>) {
+    let m = bits
+    while m != 0 {
+        let z = std.u64.trailing_zeros(m)
+        let inv = ~(m >> z)
+        let len = if inv == 0 { 64u64 } else { std.u64.trailing_zeros(inv) }
+        rs_fill(mut px, base, y + z, y + z + len, v)
+        if z + len >= 64 { return }
+        m = m & (~0u64 << (z + len))
+    }
+}
+
+/// Paints the uncovered pixels of rows `[y0, y1)` and marks them covered.
+@inline(always) @overflow(wrap)
+fn rs_cover(mut px: [u8], mut cov: [u64], base: u64, y0: u64, y1: u64, v: simd<u32, 4>) {
+    if y1 <= y0 { return }
+    for k in (y0 >> 6)..=((y1 - 1) >> 6) {
+        let m = rs_open(cov, k, y0, y1)
+        if m == 0 { continue }
+        cov[k] = cov[k] | m
+        rs_fill_bits(mut px, base, k * 64, m, v)
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn rs_covered(cov: [u64], y: u64) -> bool { (cov[y >> 6] >> (y & 63)) & 1 != 0 }
+
+@inline(always) @overflow(wrap)
+fn rs_edge(mut edges: Vec<Edge>, cov: [u64], base: u64, y: u64, rgb: u32, a: u32) {
+    if a != 0u32 && !rs_covered(cov, y) { edges.push(Edge { at: (base + y * 4).to_u32(), rgb, a }) }
+}
+
+/// Blends one pixel; `a` is the coverage in 256ths.
+@inline(always) @overflow(wrap)
+fn rs_mix(mut px: [u8], at: u64, c: u32, a: u32) {
+    let ia = 256u32 - a
+    px[at] = ((px[at].to_u32() * ia + (c & 255u32) * a) >> 8u32).to_u8()
+    px[at + 1] = ((px[at + 1].to_u32() * ia + ((c >> 8u32) & 255u32) * a) >> 8u32).to_u8()
+    px[at + 2] = ((px[at + 2].to_u32() * ia + ((c >> 16u32) & 255u32) * a) >> 8u32).to_u8()
+}
+
+@inline(always)
+fn rs_on_grid(lines: [f32], at: u64, size: u64) -> Option<u64> {
+    let g = lines[at]
+    if g >= 0.0f32 && g < size.to_f32() { .Some(g.to_u64()) } else { .None }
+}
+
+@overflow(wrap)
+fn rs_paint(mut b: Block, x0: u64, w: u64, h: u64, cs: [Curve], front: [u32], p: Paint, lut: [f32]) {
+    let n = if w - x0 < RS_COLS { w - x0 } else { RS_COLS }
+    rs_gather(mut b.near, x0, n, h, cs, front, p)
+    for i in 0..n {
+        rs_lines(mut b, i, h, front.len())
+        rs_under(mut b, i, x0 + i, w, h, p)
+        if p.ghosts { rs_ghosts(mut b, i, h, front.len(), lut) }
+        let j = b.edges.len()
+        while j > 0 { j -= 1; let g = b.edges[j]; rs_mix(mut b.px, g.at.to_u64(), g.rgb, g.a) }
+    }
+}
+
+/// Front to back: a pixel belongs to the first run that covers it fully. Soft ends in front of that wait in `edges`.
+@overflow(wrap)
+fn rs_lines(mut b: Block, i: u64, h: u64, runs: u64) {
+    let base = i * h * 4
+    for k in 0..((h + 63) / 64) { b.cov[k] = 0u64 }
+    b.edges.clear()
+    for r in 0..runs {
+        let at = r * RS_NEAR
+        let bits = b.near[at + RS_MARKS].to_u32()
+        let a = b.near[at + i * 2]
+        let e = b.near[at + i * 2 + 1]
+        if bits == 0u32 && !(e > a) { continue }
+        let c = b.near[at + RS_RGB].to_u32()
+        let v = std.simd.u32x4.splat(c | 0xFF000000u32)
+        if (bits >> i.to_u32()) & 1u32 != 0u32 {
+            rs_cover(mut b.px, mut b.cov, base, if h > RS_MARK_ROWS { h - RS_MARK_ROWS } else { 0u64 }, h, v)
+        }
+        if !(e > a) { continue }
+        let ya = a.to_u64()
+        let yb = e.to_u64()
+        if ya == yb { rs_edge(mut b.edges, b.cov, base, ya, c, ((e - a) * 256.0f32).to_u32()); continue }
+        rs_edge(mut b.edges, b.cov, base, ya, c, (((ya + 1).to_f32() - a) * 256.0f32).to_u32())
+        if yb < h { rs_edge(mut b.edges, b.cov, base, yb, c, ((e - yb.to_f32()) * 256.0f32).to_u32()) }
+        rs_cover(mut b.px, mut b.cov, base, ya + 1, yb, v)
+    }
+}
+
+/// Background and grid, only where no opaque pixel landed.
+@overflow(wrap)
+fn rs_under(mut b: Block, i: u64, x: u64, w: u64, h: u64, p: Paint) {
+    let base = i * h * 4
+    let grid = p.grid | 0xFF000000u32
+    let c = p.bg | 0xFF000000u32
+    for g in 0..p.grid_x.len() { if rs_on_grid(p.grid_x, g, w) is .Some(gx) && gx == x { c = grid } }
+    let v = std.simd.u32x4.splat(c)
+    for k in 0..((h + 63) / 64) { rs_fill_bits(mut b.px, base, k * 64, rs_open(b.cov, k, 0, h), v) }
+    for g in 0..p.grid_y.len() {
+        if rs_on_grid(p.grid_y, g, h) is .Some(y) && !rs_covered(b.cov, y) { rs_put(mut b.px, base + y * 4, grid) }
+    }
+}
+
+/// Each span is one add and one subtract. A running sum down the column then gives how many ghosts cover
+/// each pixel and the sum of their colors, so the cost does not depend on span height.
+@overflow(wrap)
+fn rs_ghosts(mut b: Block, i: u64, h: u64, runs: u64, lut: [f32]) {
+    let base = i * h * 4
+    let zero = std.simd.u32x4.splat(0u32)
+    for y in 0..=h { std.simd.u32x4.store_slice(zero, mut b.acc, y * 4) }
+    let any = false
+    for r in 0..runs {
+        let at = r * RS_NEAR
+        let a = b.near[at + RS_GHOSTS + i * 2]
+        let e = b.near[at + RS_GHOSTS + i * 2 + 1]
+        if !(e > a) { continue }
+        any = true
+        let c = b.near[at + RS_RGB].to_u32()
+        let v = std.simd.u32x4.from_array([c & 255u32, (c >> 8u32) & 255u32, (c >> 16u32) & 255u32, 1u32])
+        // Whole pixels, and at least one, so a thin ghost never disappears.
+        let ya = a.to_u64()
+        let yb = if e.to_u64() > ya { e.to_u64() } else { ya + 1 }
+        std.simd.u32x4.store_slice(std.simd.u32x4.wrapping_add(std.simd.u32x4.load_slice(b.acc, ya * 4), v), mut b.acc, ya * 4)
+        std.simd.u32x4.store_slice(std.simd.u32x4.wrapping_sub(std.simd.u32x4.load_slice(b.acc, yb * 4), v), mut b.acc, yb * 4)
+    }
+    if !any { return }
+    let half = std.simd.f32x4.splat(0.5f32)
+    let s = zero
+    for y in 0..h {
+        s = std.simd.u32x4.wrapping_add(s, std.simd.u32x4.load_slice(b.acc, y * 4))
+        let count = std.simd.u32x4.lane(s, 3)
+        if count == 0u32 || rs_covered(b.cov, y) { continue }
+        let at = base + y * 4
+        let k = std.simd.f32x4.splat(lut[(count * 2u32).to_u64()])
+        let rest = std.simd.f32x4.splat(lut[(count * 2u32 + 1u32).to_u64()])
+        let below = std.simd.u32x4.to_f32(std.simd.u32x4.from_array([b.px[at].to_u32(), b.px[at + 1].to_u32(), b.px[at + 2].to_u32(), 0u32]))
+        let o = std.simd.f32x4.to_u32(std.simd.f32x4.fma(std.simd.u32x4.to_f32(s), k, std.simd.f32x4.fma(below, rest, half)))
+        rs_put(mut b.px, at, std.simd.u32x4.lane(o, 0) | (std.simd.u32x4.lane(o, 1) << 8u32) | (std.simd.u32x4.lane(o, 2) << 16u32))
+    }
+}
+
+/// Turns a 4x4 group of column-major pixels at `s` (columns `hb` bytes apart) into rows at `d` (`wb` bytes apart).
+@inline(always) @overflow(wrap)
+fn rs_turn4(mut px: [u8], src: [u8], s: u64, hb: u64, d: u64, wb: u64) {
+    let c0 = std.simd.u32x4.load(src, s)
+    let c1 = std.simd.u32x4.load(src, s + hb)
+    let c2 = std.simd.u32x4.load(src, s + hb * 2)
+    let c3 = std.simd.u32x4.load(src, s + hb * 3)
+    std.simd.u32x4.store(std.simd.u32x4.from_array([std.simd.u32x4.lane(c0, 0), std.simd.u32x4.lane(c1, 0), std.simd.u32x4.lane(c2, 0), std.simd.u32x4.lane(c3, 0)]), mut px, d)
+    std.simd.u32x4.store(std.simd.u32x4.from_array([std.simd.u32x4.lane(c0, 1), std.simd.u32x4.lane(c1, 1), std.simd.u32x4.lane(c2, 1), std.simd.u32x4.lane(c3, 1)]), mut px, d + wb)
+    std.simd.u32x4.store(std.simd.u32x4.from_array([std.simd.u32x4.lane(c0, 2), std.simd.u32x4.lane(c1, 2), std.simd.u32x4.lane(c2, 2), std.simd.u32x4.lane(c3, 2)]), mut px, d + wb * 2)
+    std.simd.u32x4.store(std.simd.u32x4.from_array([std.simd.u32x4.lane(c0, 3), std.simd.u32x4.lane(c1, 3), std.simd.u32x4.lane(c2, 3), std.simd.u32x4.lane(c3, 3)]), mut px, d + wb * 3)
+}
+
+/// Copies rows `y0..` of the finished blocks into the row-major tile.
+@overflow(wrap)
+fn rs_rows(mut px: [u8], blocks: [Block], y0: u64, w: u64, h: u64) {
+    let rows = px.len() / (w * 4)
+    for bi in 0..blocks.len() {
+        let x0 = bi * RS_COLS
+        let n = if w - x0 < RS_COLS { w - x0 } else { RS_COLS }
+        let src: [u8] = blocks[bi].px
+        let y: u64 = 0
+        if n == RS_COLS {
+            while y + 4 <= rows {
+                for g in 0..4u64 { rs_turn4(mut px, src, (g * 4 * h + y0 + y) * 4, h * 4, (y * w + x0 + g * 4) * 4, w * 4) }
+                y += 4
+            }
+        }
+        while y < rows {
+            for i in 0..n { for k in 0..4u64 { px[(y * w + x0 + i) * 4 + k] = src[(i * h + y0 + y) * 4 + k] } }
+            y += 1
+        }
+    }
+}

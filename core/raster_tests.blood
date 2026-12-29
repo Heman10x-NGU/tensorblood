@@ -1,0 +1,517 @@
+namespace tb_core
+
+const RS_NAN32: u32 = 0x7fc00000u32
+
+/// `PoolTasks` with a fixed worker count, whatever the machine or `BLOOD_THREADS` says.
+layer RsEight: std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 { 8u64 }
+    ..
+}
+layer RsOne: std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 { 1u64 }
+    ..
+}
+
+fn rs_rng(mut s: u64) -> u64 { s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); s >> 20 }
+fn rs_pick(mut s: u64, n: u64) -> u64 { rs_rng(mut s) % n }
+
+fn rs_paper() -> Paint { Paint { bg: 0x141414u32, grid: 0x303840u32, y_top: 0.0, y_per_px: 1.0 } }
+/// With `rs_paper`, `y_top` 0 and one unit per pixel, a value of `-y` sits `y` pixels below the top.
+fn rs_curve(rgb: u32) -> Curve { Curve { plot: 0u32, run: RunId { ix: 0u32 }, rgb } }
+fn rs_env(w: u64, top: f32, bottom: f32) -> Env {
+    let e = Env {}
+    for _ in 0..w { e.span.push(-bottom); e.span.push(-top) }
+    e
+}
+
+/// Top and bottom of the clamped span, worked out from the design text and not shared with the product.
+fn rs_ref_span(e: Env, x: u64, h: u64, p: Paint) -> Option<(f32, f32)> {
+    if e.span.len() <= x * 2 + 1 { return .None }
+    let lo = e.span[x * 2].to_f64()
+    let hi = e.span[x * 2 + 1].to_f64()
+    if !(lo <= hi) { return .None }
+    let hf = h.to_f64()
+    let half = p.half_width.to_f64()
+    let top = std.f64.min(std.f64.max((p.y_top - hi) / p.y_per_px - half, 0.0), hf).to_f32()
+    let bottom = std.f64.min(std.f64.max((p.y_top - lo) / p.y_per_px + half, 0.0), hf).to_f32()
+    if bottom > top { .Some((top, bottom)) } else { .None }
+}
+/// Coverage of pixel row `y`, in 256ths.
+fn rs_ref_cover(e: Env, x: u64, y: u64, h: u64, p: Paint) -> u32 {
+    if rs_ref_span(e, x, h, p) is .Some(s) {
+        let from = std.f32.max(s.0, y.to_f32())
+        let to = std.f32.min(s.1, (y + 1).to_f32())
+        if to > from { return ((to - from) * 256.0f32).to_u32() }
+    }
+    0u32
+}
+fn rs_ref_mix(under: u32, over: u32, a: u32) -> u32 {
+    let out = 0u32
+    for s in [0u32, 8u32, 16u32] {
+        let c = (((under >> s) & 255u32) * (256u32 - a) + ((over >> s) & 255u32) * a) / 256u32
+        out = out | (c << s)
+    }
+    out
+}
+fn rs_ref_on(lines: [f32], at: u64) -> bool {
+    for i in 0..lines.len() { if lines[i] >= at.to_f32() && lines[i] < (at + 1).to_f32() { return true } }
+    false
+}
+fn rs_ref_ground(p: Paint, x: u64, y: u64) -> u32 { if rs_ref_on(p.grid_x, x) || rs_ref_on(p.grid_y, y) { p.grid } else { p.bg } }
+/// Painter's order without ghosts: every pixel, every run, back to front.
+fn rs_ref_pixel(cs: [Curve], front: [u32], p: Paint, x: u64, y: u64, h: u64) -> u32 {
+    let c = rs_ref_ground(p, x, y)
+    let r = front.len()
+    while r > 0 {
+        r -= 1
+        let k = front[r].to_u64()
+        c = rs_ref_mix(c, cs[k].rgb, rs_ref_cover(cs[k].line, x, y, h, p))
+        if y + 8 >= h {
+            for i in 0..cs[k].line.bad_x.len() {
+                let b = cs[k].line.bad_x[i].to_u64()
+                if b <= x + 1 && x <= b + 1 { c = cs[k].rgb }
+            }
+        }
+    }
+    c
+}
+
+fn rs_at(t: Tile, x: u64, y: u64) -> u32 {
+    let q = (y * t.w.to_u64() + x) * 4
+    t.px[q].to_u32() | (t.px[q + 1].to_u32() << 8u32) | (t.px[q + 2].to_u32() << 16u32)
+}
+fn rs_opaque(t: Tile) -> bool {
+    if t.px.len() != t.w.to_u64() * t.h.to_u64() * 4 { return false }
+    for i in 0..(t.px.len() / 4) { if t.px[i * 4 + 3] != 255u8 { return false } }
+    true
+}
+/// Pixels that differ from the reference; 0 means every byte matches, alpha included.
+fn rs_wrong(t: Tile, cs: [Curve], front: [u32], p: Paint) -> u64 {
+    let bad: u64 = if rs_opaque(t) { 0 } else { 1 }
+    for y in 0..t.h.to_u64() { for x in 0..t.w.to_u64() {
+        if rs_at(t, x, y) != rs_ref_pixel(cs, front, p, x, y, t.h.to_u64()) { bad += 1 }
+    } }
+    bad
+}
+fn rs_near1(a: u32, b: u32) -> bool {
+    for s in [0u32, 8u32, 16u32] {
+        let x = (a >> s) & 255u32
+        let y = (b >> s) & 255u32
+        if x > y + 1u32 || y > x + 1u32 { return false }
+    }
+    true
+}
+
+/// Columns of every kind: flat, tall, thin, touching pixel borders, far outside, not finite, and empty.
+fn rs_random_env(mut s: u64, w: u64, h: u64) -> Env {
+    let e = Env {}
+    let kind = rs_pick(mut s, 6)
+    // A short `span` leaves the last columns empty.
+    let cols = if rs_pick(mut s, 8) == 0 { w / 2 } else { w }
+    let mid = rs_pick(mut s, h * 8 + 1).to_f32() / 8.0f32
+    for x in 0..cols {
+        let a = rs_pick(mut s, (h + 8) * 16).to_f32() / 16.0f32 - 4.0f32
+        let shape = if kind == 5 { rs_pick(mut s, 9) } else { kind }
+        let (top, bottom) = match shape {
+            0 => (mid, mid)
+            1 => (a, a + rs_pick(mut s, h * 4 + 1).to_f32() / 4.0f32)
+            2 => (a, a + rs_pick(mut s, 40).to_f32() / 32.0f32)
+            3 => (a.to_i64().to_f32(), a.to_i64().to_f32() + rs_pick(mut s, 70).to_f32())
+            4 => (a, a)
+            5 => (-1.0e9f32, 1.0e9f32)
+            6 => (if x % 2 == 0 { 1.0e9f32 } else { -1.0e9f32 }, if x % 2 == 0 { 1.0e9f32 } else { -1.0e9f32 })
+            7 => (std.f32.from_bits(RS_NAN32), a)
+            _ => (-3.4e38f32, 3.4e38f32)
+        }
+        // Every so often an empty column: lowest above highest.
+        if rs_pick(mut s, 12) == 0 { e.span.push(3.4e38f32); e.span.push(-3.4e38f32) } else { e.span.push(-bottom); e.span.push(-top) }
+    }
+    if rs_pick(mut s, 3) == 0 { for x in 0..w { if rs_pick(mut s, 9) == 0 { e.bad_x.push(x.to_u32()) } } }
+    e
+}
+struct RsChart { cs: Vec<Curve>, front: Vec<u32>, p: Paint, w: u32, h: u32 }
+fn rs_random_chart(seed: u64, w: u64, h: u64, ghosts: bool) -> RsChart {
+    let s = seed * 7919 + 17
+    let cs: Vec<Curve> = []
+    let front: Vec<u32> = []
+    let runs = rs_pick(mut s, 14)
+    for r in 0..runs {
+        let c = rs_curve(rs_pick(mut s, 0x1000000).to_u32())
+        c.line = rs_random_env(mut s, w, h)
+        if ghosts { c.ghost = rs_random_env(mut s, w, h) }
+        cs.push(move c)
+        front.push(r.to_u32())
+    }
+    // Shuffle, then sometimes hide a run.
+    for i in 0..runs { let j = rs_pick(mut s, runs); let a = front[i]; front[i] = front[j]; front[j] = a }
+    if runs > 2 && rs_pick(mut s, 2) == 0 { front.truncate(runs - 1) }
+    let p = rs_paper()
+    p.bg = rs_pick(mut s, 0x1000000).to_u32()
+    p.grid = rs_pick(mut s, 0x1000000).to_u32()
+    // Zoom and shift, so rows do not line up with units. Powers of two are not enough: 1.7 rounds.
+    let scale = [1.0f64, 0.5, 1.7, 3.0][rs_pick(mut s, 4)]
+    p.y_per_px = scale
+    p.y_top = rs_pick(mut s, 100).to_f64() / 7.0
+    p.half_width = [1.0f32, 0.5f32, 0.75f32, 2.3f32, 0.1f32][rs_pick(mut s, 5)]
+    p.ghosts = ghosts
+    for _ in 0..rs_pick(mut s, 4) { p.grid_x.push(rs_pick(mut s, w * 4 + 8).to_f32() / 4.0f32 - 1.0f32) }
+    for _ in 0..rs_pick(mut s, 4) { p.grid_y.push(rs_pick(mut s, h * 4 + 8).to_f32() / 4.0f32 - 1.0f32) }
+    RsChart { cs: move cs, front: move front, p: move p, w: w.to_u32(), h: h.to_u32() }
+}
+
+test "rs: 200 random charts match the back-to-front reference byte for byte" {
+    provide { std.tasks.PoolTasks } {
+        let s: u64 = 99
+        let painted: u64 = 0
+        // One tile for all charts, so stale pixels and scratch from the last size would show.
+        let t = Tile {}
+        for seed in 0..200u64 {
+            let w = 1 + rs_pick(mut s, 90)
+            let h = 1 + rs_pick(mut s, 140)
+            let c = rs_random_chart(seed, w, h, false)
+            t.resize(c.w, c.h, c.front.len())
+            t.draw(c.cs, c.front, c.p)
+            assert rs_wrong(t, c.cs, c.front, c.p) == 0
+            for y in 0..h { for x in 0..w { if rs_at(t, x, y) != rs_ref_ground(c.p, x, y) { painted += 1 } } }
+        }
+        // The charts are not blank.
+        assert painted > 100000
+    }
+}
+
+test "rs: block and word borders match the reference" {
+    provide { std.tasks.PoolTasks } {
+        let seed: u64 = 1000
+        for w in [1u64, 15u64, 16u64, 17u64, 100u64] {
+            for h in [1u64, 63u64, 64u64, 65u64, 130u64] {
+                for _ in 0..3u64 {
+                    seed += 1
+                    let c = rs_random_chart(seed, w, h, false)
+                    let t = Tile {}
+                    t.resize(c.w, c.h, c.front.len())
+                    t.draw(c.cs, c.front, c.p)
+                    assert rs_wrong(t, c.cs, c.front, c.p) == 0
+                }
+            }
+        }
+    }
+}
+
+test "rs: huge, NaN and empty extents" {
+    provide { std.tasks.PoolTasks } {
+        let nan = std.f32.from_bits(RS_NAN32)
+        let c = rs_curve(0xFF8000u32)
+        // Column 0 covers everything; 1 and 2 are far below and above; 3 to 5 hold NaN; 6 is empty.
+        c.line.span = [-1.0e9f32, 1.0e9f32, -1.0e9f32, -1.0e9f32, 1.0e9f32, 1.0e9f32, nan, 0.0f32, 0.0f32, nan, nan, nan, 3.4e38f32, -3.4e38f32]
+        let cs: Vec<Curve> = [move c]
+        let front: Vec<u32> = [0u32]
+        let t = Tile {}
+        t.resize(8u32, 70u32, 1)
+        t.draw(cs, front, rs_paper())
+        for y in 0..70u64 {
+            assert rs_at(t, 0, y) == 0xFF8000u32
+            for x in 1..8u64 { assert rs_at(t, x, y) == 0x141414u32 }
+        }
+        assert rs_opaque(t)
+        // A NaN or zero scale draws no line and does not trap.
+        for scale in [0.0f64, std.f64.from_bits(0x7ff8000000000000u64)] {
+            let p = rs_paper()
+            p.y_per_px = scale
+            t.draw(cs, front, p)
+            assert rs_opaque(t) && rs_at(t, 7, 0) == 0x141414u32
+        }
+    }
+}
+
+test "rs: a flat line has soft ends" {
+    provide { std.tasks.PoolTasks } {
+        let c = rs_curve(0xFFFFFFu32)
+        // Center 10.25, half width 1: rows 9.25 to 11.25.
+        c.line = rs_env(20, 10.25f32, 10.25f32)
+        let cs: Vec<Curve> = [move c]
+        let p = rs_paper()
+        p.bg = 0u32
+        let t = Tile {}
+        t.resize(20u32, 20u32, 1)
+        t.draw(cs, [0u32].to_vec(), p)
+        for x in 0..20u64 {
+            assert rs_at(t, x, 8) == 0u32 && rs_at(t, x, 12) == 0u32
+            assert rs_at(t, x, 9) == 0xBFBFBFu32 && rs_at(t, x, 10) == 0xFFFFFFu32 && rs_at(t, x, 11) == 0x3F3F3Fu32
+        }
+    }
+}
+
+test "rs: colors are stored blue green red alpha, top row first" {
+    provide { std.tasks.PoolTasks } {
+        let c = rs_curve(0x112233u32)
+        c.line = rs_env(17, -5.0f32, 0.0f32)
+        let cs: Vec<Curve> = [move c]
+        let t = Tile {}
+        t.resize(17u32, 5u32, 1)
+        t.draw(cs, [0u32].to_vec(), rs_paper())
+        assert t.px[0..4] == [0x33u8, 0x22u8, 0x11u8, 255u8]
+        assert t.px[17 * 4..17 * 4 + 4] == [0x14u8, 0x14u8, 0x14u8, 255u8]
+    }
+}
+
+test "rs: front decides which run is on top" {
+    provide { std.tasks.PoolTasks } {
+        let cs: Vec<Curve> = []
+        for rgb in [0xFF0000u32, 0x00FF00u32, 0x0000FFu32] {
+            let c = rs_curve(rgb)
+            c.line = rs_env(30, 5.0f32, 90.0f32)
+            cs.push(move c)
+        }
+        let t = Tile {}
+        t.resize(30u32, 100u32, 3)
+        for order in [[0u32, 1u32, 2u32], [1u32, 2u32, 0u32], [2u32, 0u32, 1u32], [2u32, 1u32, 0u32]] {
+            t.draw(cs, order, rs_paper())
+            for x in 0..30u64 { assert rs_at(t, x, 50) == cs[order[0].to_u64()].rgb }
+        }
+        // A run left out of `front` is not drawn.
+        t.draw(cs, [1u32].to_vec(), rs_paper())
+        assert rs_at(t, 3, 50) == 0x00FF00u32
+        t.draw(cs, [], rs_paper())
+        assert rs_at(t, 3, 50) == 0x141414u32
+    }
+}
+
+test "rs: bad values get a 3 by 8 mark" {
+    provide { std.tasks.PoolTasks } {
+        let c = rs_curve(0xFF00FFu32)
+        // 0 and 39 are the tile's sides; 15 and 16 straddle a block border.
+        c.line.bad_x = [0u32, 15u32, 32u32, 39u32]
+        let cs: Vec<Curve> = [move c]
+        let t = Tile {}
+        t.resize(40u32, 66u32, 1)
+        t.draw(cs, [0u32].to_vec(), rs_paper())
+        for y in 0..66u64 { for x in 0..40u64 {
+            let on = y >= 58 && (x <= 1 || (x >= 14 && x <= 16) || (x >= 31 && x <= 33) || x >= 38)
+            assert rs_at(t, x, y) == (if on { 0xFF00FFu32 } else { 0x141414u32 })
+        } }
+        // A tile shorter than the mark is filled to its top.
+        t.resize(40u32, 3u32, 1)
+        t.draw(cs, [0u32].to_vec(), rs_paper())
+        assert rs_at(t, 15, 0) == 0xFF00FFu32 && rs_at(t, 20, 0) == 0x141414u32
+    }
+}
+
+test "rs: grid lines lie under curves and ghosts" {
+    provide { std.tasks.PoolTasks } {
+        let c = rs_curve(0xFFFFFFu32)
+        c.line = rs_env(40, 30.0f32, 40.0f32)
+        c.ghost = rs_env(40, 50.0f32, 60.0f32)
+        let cs: Vec<Curve> = [move c]
+        let p = rs_paper()
+        p.grid_x = [18.6f32, -0.5f32, 40.0f32, std.f32.from_bits(RS_NAN32)]
+        p.grid_y = [5.2f32, 35.0f32, 55.0f32, 80.0f32]
+        let t = Tile {}
+        t.resize(40u32, 80u32, 1)
+        t.draw(cs, [0u32].to_vec(), p)
+        for x in 0..40u64 {
+            assert rs_at(t, x, 5) == p.grid
+            assert rs_at(t, x, 10) == (if x == 18 { p.grid } else { p.bg })
+            assert rs_at(t, x, 35) == 0xFFFFFFu32
+            assert rs_near1(rs_at(t, x, 55), rs_ref_mix_f(p.grid, 0xFFFFFFu32, 0.22))
+            assert rs_near1(rs_at(t, x, 57), rs_ref_mix_f(if x == 18 { p.grid } else { p.bg }, 0xFFFFFFu32, 0.22))
+        }
+    }
+}
+
+fn rs_ref_mix_f(under: u32, over: u32, a: f64) -> u32 {
+    let out = 0u32
+    for s in [0u32, 8u32, 16u32] {
+        let c = ((under >> s) & 255u32).to_f64() * (1.0 - a) + ((over >> s) & 255u32).to_f64() * a
+        out = out | ((c + 0.5).to_u32() << s)
+    }
+    out
+}
+
+test "rs: one ghost is a 22 percent blend at any height" {
+    provide { std.tasks.PoolTasks } {
+        for rgb in [0xFFFFFFu32, 0x4C9AFFu32, 0x000000u32, 0xFF0001u32] {
+            for bottom in [21.0f32, 60.0f32, 500.0f32] {
+                let c = rs_curve(rgb)
+                c.ghost = rs_env(33, 20.0f32, bottom)
+                let cs: Vec<Curve> = [move c]
+                let t = Tile {}
+                t.resize(33u32, 100u32, 1)
+                let p = rs_paper()
+                t.draw(cs, [0u32].to_vec(), p)
+                // Rows 19 to bottom + 1, from the half width of 1.
+                let end = if bottom > 99.0f32 { 100u64 } else { bottom.to_u64() + 1 }
+                for y in 0..100u64 { for x in 0..33u64 {
+                    let want = if y >= 19 && y < end { rs_ref_mix_f(p.bg, rgb, 0.22) } else { p.bg }
+                    assert rs_near1(rs_at(t, x, y), want)
+                } }
+                assert rs_opaque(t)
+                p.ghosts = false
+                t.draw(cs, [0u32].to_vec(), p)
+                assert rs_at(t, 5, 20) == p.bg
+            }
+        }
+    }
+}
+
+test "rs: n ghosts have opacity 1 - 0.78^n and average color" {
+    provide { std.tasks.PoolTasks } {
+        // Same color first, so only the opacity matters; then two colors; then more runs than `resize` announced.
+        for n in [1u64, 2u64, 3u64, 7u64, 40u64] {
+            let cs: Vec<Curve> = []
+            let front: Vec<u32> = []
+            for r in 0..n {
+                let c = rs_curve(0xE0C0A0u32)
+                // Run r starts at row 10 * r + 1, so row 10 * r + 5 is under r + 1 ghosts.
+                c.ghost = rs_env(18, (r * 10 + 2).to_f32(), 1000.0f32)
+                cs.push(move c)
+                front.push(r.to_u32())
+            }
+            let t = Tile {}
+            t.resize(18u32, (n * 10 + 1).to_u32(), 1)
+            let p = rs_paper()
+            t.draw(cs, front, p)
+            let rest: f64 = 1.0
+            for k in 0..n {
+                rest = rest * 0.78
+                assert rs_near1(rs_at(t, 17, k * 10 + 5), rs_ref_mix_f(p.bg, 0xE0C0A0u32, 1.0 - rest))
+            }
+        }
+        let a = rs_curve(0xFF0000u32)
+        a.ghost = rs_env(4, 0.0f32, 9.0f32)
+        let b = rs_curve(0x0000FFu32)
+        b.ghost = rs_env(4, 0.0f32, 9.0f32)
+        let cs: Vec<Curve> = [move a, move b]
+        let p = rs_paper()
+        let t = Tile {}
+        t.resize(4u32, 8u32, 2)
+        t.draw(cs, [0u32, 1u32].to_vec(), p)
+        let first = t.px.clone()
+        assert rs_near1(rs_at(t, 2, 4), rs_ref_mix_f(p.bg, 0x800080u32, 1.0 - 0.78 * 0.78))
+        t.draw(cs, [1u32, 0u32].to_vec(), p)
+        assert t.px == first
+    }
+}
+
+test "rs: random ghosts match a per-pixel count" {
+    provide { std.tasks.PoolTasks } {
+        for seed in 0..40u64 {
+            let w = 1 + seed % 35
+            let h = 1 + seed * 5 % 131
+            let c = rs_random_chart(seed + 5000, w, h, true)
+            // No lines or marks, so nothing hides a ghost.
+            for i in 0..c.cs.len() { c.cs[i].line = Env {} }
+            let t = Tile {}
+            t.resize(c.w, c.h, c.front.len())
+            t.draw(c.cs, c.front, c.p)
+            assert rs_opaque(t)
+            for x in 0..w { for y in 0..h {
+                let n: u64 = 0
+                let sum: [f64; 3] = [0.0, 0.0, 0.0]
+                for r in 0..c.front.len() {
+                    let k = c.front[r].to_u64()
+                    if rs_ref_span(c.cs[k].ghost, x, h, c.p) is .Some(s) {
+                        let first = s.0.to_u64()
+                        if y == first || (y > first && y < s.1.to_u64()) {
+                            n += 1
+                            for q in 0..3u64 { sum[q] += ((c.cs[k].rgb >> (q * 8).to_u32()) & 255u32).to_f64() }
+                        }
+                    }
+                }
+                let ground = rs_ref_ground(c.p, x, y)
+                let rest: f64 = 1.0
+                for _ in 0..n { rest = rest * 0.78 }
+                let want = 0u32
+                for q in 0..3u64 {
+                    let s = (q * 8).to_u32()
+                    let avg = if n == 0 { 0.0 } else { sum[q] / n.to_f64() }
+                    want = want | ((((ground >> s) & 255u32).to_f64() * rest + avg * (1.0 - rest) + 0.5).to_u32() << s)
+                }
+                assert rs_near1(rs_at(t, x, y), want)
+            } }
+        }
+    }
+}
+
+test "rs: lines hide ghosts and blend softly over them" {
+    provide { std.tasks.PoolTasks } {
+        let c = rs_curve(0xFFFFFFu32)
+        // Rows 9.5 to 20.5 solid inside, half covered at both ends.
+        c.line = rs_env(16, 10.5f32, 19.5f32)
+        c.ghost = rs_env(16, 0.0f32, 40.0f32)
+        let cs: Vec<Curve> = [move c]
+        let p = rs_paper()
+        p.bg = 0u32
+        let t = Tile {}
+        t.resize(16u32, 40u32, 1)
+        t.draw(cs, [0u32].to_vec(), p)
+        let ghost = rs_at(t, 0, 30)
+        assert rs_near1(ghost, 0x383838u32)
+        for y in 10..20u64 { assert rs_at(t, 8, y) == 0xFFFFFFu32 }
+        assert rs_at(t, 8, 9) == rs_ref_mix(ghost, 0xFFFFFFu32, 128u32)
+        assert rs_at(t, 8, 20) == rs_ref_mix(ghost, 0xFFFFFFu32, 128u32)
+    }
+}
+
+test "rs: empty tiles draw nothing" {
+    provide { std.tasks.PoolTasks } {
+        let c = rs_random_chart(3, 20, 20, true)
+        let t = Tile {}
+        t.draw(c.cs, c.front, c.p)
+        for size in [(0u32, 0u32), (0u32, 9u32), (9u32, 0u32)] {
+            t.resize(20u32, 20u32, 4)
+            t.resize(size.0, size.1, 4)
+            t.draw(c.cs, c.front, c.p)
+            assert t.px.is_empty() && t.w == size.0 && t.h == size.1
+        }
+        t.resize(20u32, 20u32, 4)
+        c.p.ghosts = false
+        t.draw(c.cs, c.front, c.p)
+        assert rs_wrong(t, c.cs, c.front, c.p) == 0
+    }
+}
+
+fn rs_draw_new(c: RsChart) -> Tile needs { std.tasks.Tasks } {
+    let t = Tile {}
+    t.resize(c.w, c.h, c.front.len())
+    t.draw(c.cs, c.front, c.p)
+    move t
+}
+test "rs: 1 and 8 workers paint the same bytes" {
+    for seed in 0..12u64 {
+        let c = rs_random_chart(seed + 300, 200 + seed * 13, 150 + seed * 17, true)
+        let one = Tile {}
+        provide { std.tasks.PoolTasks, RsOne } {
+            assert std.tasks.Tasks.width() == 1
+            one = rs_draw_new(c)
+        }
+        assert rs_opaque(one)
+        provide { std.tasks.PoolTasks, RsEight } {
+            assert std.tasks.Tasks.width() == 8
+            for _ in 0..4u64 { let t = rs_draw_new(c); assert t.px == one.px }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+fn rs_warm_draw(mut t: Tile, c: RsChart) needs { std.tasks.Tasks } { t.draw(c.cs, c.front, c.p) }
+@budget(max_heap_allocs: 0)
+fn rs_warm_resize(mut t: Tile, w: u32, h: u32, runs: u64) { t.resize(w, h, runs) }
+test "rs: a draw after resize allocates nothing with one worker" {
+    provide { std.tasks.PoolTasks, RsOne } {
+        assert std.tasks.Tasks.width() == 1
+        for seed in 0..20u64 {
+            let c = rs_random_chart(seed + 700, 130, 140, true)
+            let t = Tile {}
+            t.resize(c.w, c.h, c.front.len())
+            let before = std.perf.heap_allocs()
+            rs_warm_draw(mut t, c)
+            rs_warm_draw(mut t, c)
+            assert std.perf.heap_allocs() == before
+            // The same size, fewer runs, or a smaller tile needs no memory either.
+            rs_warm_resize(mut t, c.w, c.h, c.front.len())
+            rs_warm_resize(mut t, 60u32, 50u32, 0)
+            rs_warm_draw(mut t, c)
+            assert rs_opaque(t) && t.w == 60u32 && t.h == 50u32
+        }
+    }
+}

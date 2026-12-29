@@ -1,14 +1,507 @@
 namespace tb_core
-// STUB(T1C)
+
+/// X to pixel columns: `(x - x0) * w / span`. Multiplying first keeps integer steps exact on column borders.
+@derive(Copy)
+priv struct CvCols { x0: f64, w: f64, span: f64 }
+@inline(always)
+priv fn cv_col(m: CvCols, x: f64) -> f64 { (x - m.x0) * m.w / m.span }
+
+/// How many drawable points fell inside the window, and where the last one was.
+@derive(Copy)
+priv struct CvSeen { n: u64 = 0, col: u64 = 0, y: f32 = 0.0 }
+
+/// Sets the length without giving memory back. New slots hold 0.
+priv fn cv_sized(mut v: Vec<f32>, n: u64) {
+    v.truncate(n)
+    let have = v.len()
+    v.reserve(n - have)
+    for _ in have..n { v.push(0.0f32) }
+}
+
+priv fn cv_constant(vals: [f32]) -> bool {
+    for i in 1..vals.len() { if vals[i] != vals[0] { return false } }
+    vals.len() > 0 && std.f32.is_finite(vals[0])
+}
+
 /// One curve, the reference implementation of section 4.4 rule 2.
-pub fn ema(_vals: [f32], _w: f64, mut _out: Vec<f32>) {}
+pub fn ema(vals: [f32], w: f64, mut out: Vec<f32>) {
+    let n = vals.len()
+    cv_sized(mut out, n)
+    if cv_constant(vals) {
+        for i in 0..n { out[i] = vals[i] }
+        return
+    }
+    let last: f64 = 0.0
+    let wk: f64 = 1.0
+    for i in 0..n {
+        let y = vals[i].to_f64()
+        if !std.f64.is_finite(y) { out[i] = vals[i]; continue }
+        last = last * w + (1.0 - w) * y
+        wk = wk * w
+        out[i] = (if w == 1.0 { last } else { last / (1.0 - wk) }).to_f32()
+    }
+}
+
+/// True when every value is finite: `v * 0` is NaN for NaN and infinity, and NaN sticks to a sum.
+priv fn cv_all_finite(vals: [f32]) -> bool {
+    let n = vals.len()
+    let z = std.simd.f32x4.splat(0.0f32)
+    let acc = z
+    let i: u64 = 0
+    while i + 4 <= n { acc = std.simd.f32x4.fma(std.simd.f32x4.load_slice(vals, i), z, acc); i += 4 }
+    let sum = std.simd.f32x4.reduce_add(acc)
+    while i < n { sum += vals[i] * 0.0f32; i += 1 }
+    sum == 0.0
+}
+
+/// Four equal-length, all-finite curves at once: the dependency chain is shared by four lanes.
+priv fn cv_ema4(mut cs: [Curve], a: [f32], b: [f32], c: [f32], d: [f32], w: f64) {
+    let n = a.len()
+    for i in 0..4u64 { cv_sized(mut cs[i].smooth, n) }
+    let vw = std.simd.f64x2.splat(w)
+    let vb = std.simd.f64x2.splat(1.0 - w)
+    let la = std.simd.f64x2.splat(0.0)
+    let lb = la
+    let wk: f64 = 1.0
+    for i in 0..n {
+        let ya = std.simd.f64x2.from_array([a[i].to_f64(), b[i].to_f64()])
+        let yb = std.simd.f64x2.from_array([c[i].to_f64(), d[i].to_f64()])
+        la = std.simd.f64x2.fma(la, vw, std.simd.f64x2.mul(vb, ya))
+        lb = std.simd.f64x2.fma(lb, vw, std.simd.f64x2.mul(vb, yb))
+        wk = wk * w
+        let k = std.simd.f64x2.splat(1.0 / (1.0 - wk))
+        let oa = std.simd.f64x2.mul(la, k)
+        let ob = std.simd.f64x2.mul(lb, k)
+        cs[0].smooth[i] = std.simd.f64x2.lane(oa, 0).to_f32()
+        cs[1].smooth[i] = std.simd.f64x2.lane(oa, 1).to_f32()
+        cs[2].smooth[i] = std.simd.f64x2.lane(ob, 0).to_f32()
+        cs[3].smooth[i] = std.simd.f64x2.lane(ob, 1).to_f32()
+    }
+}
+
+/// Index of the first point at or right of column position `c`. Needs a series sorted on `axis`.
+priv fn cv_first(s: Series, axis: XAxis, m: CvCols, n: u64, c: f64) -> u64 {
+    let lo: u64 = 0
+    let hi = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if cv_col(m, s.x_at(mid, axis)) >= c { hi = mid } else { lo = mid + 1 }
+    }
+    lo
+}
+
+/// Same answer as `cv_first` for evenly spaced steps: guess the index, then check it against its neighbors.
+priv fn cv_first_regular(s: Series, r: StepRun, m: CvCols, n: u64, c: f64) -> u64 {
+    let g = std.num.min(std.f64.ceil((m.x0 + c * m.span / m.w - r.first.to_f64()) / r.stride.to_f64()).to_u64(), n)
+    for _ in 0..4u64 {
+        if g > 0 && cv_col(m, s.step(g - 1).to_f64()) >= c { g -= 1 }
+        else if g < n && cv_col(m, s.step(g).to_f64()) < c { g += 1 }
+        else { return g }
+    }
+    cv_first(s, .Step, m, n, c)
+}
+
+@inline(always)
+priv fn cv_put(mut span: Vec<f32>, col: u64, y: f32) {
+    if y < span[col * 2] { span[col * 2] = y }
+    if y > span[col * 2 + 1] { span[col * 2 + 1] = y }
+}
+
+@inline(always)
+priv fn cv_drawable(v: f32, log: bool) -> bool { std.f32.is_finite(v) && (!log || v > 0.0) }
+@inline(always)
+priv fn cv_y(v: f32, log: bool) -> f64 { if log { std.f64.log10(v.to_f64()) } else { v.to_f64() } }
+
+/// Height of the line from `(pa, ya)` to `(pb, yb)` at `c`. Clamped, so rounding never leaves the two ends.
+priv fn cv_cross(pa: f64, ya: f64, pb: f64, yb: f64, c: f64) -> f32 {
+    if c == pa { return ya.to_f32() }
+    if c == pb { return yb.to_f32() }
+    let y = ya + (yb - ya) * ((c - pa) / (pb - pa))
+    std.f64.max(std.f64.min(ya, yb), std.f64.min(std.f64.max(ya, yb), y)).to_f32()
+}
+
+/// Adds the line's height at every column border it touches, to the columns on both sides.
+priv fn cv_segment(mut span: Vec<f32>, w: f64, pa: f64, ya: f64, pb: f64, yb: f64) {
+    let l = std.f64.min(pa, pb)
+    let r = std.f64.max(pa, pb)
+    if r <= 0.0 || l >= w { return }
+    if l < 0.0 { cv_put(mut span, 0, cv_cross(pa, ya, pb, yb, 0.0)) }
+    let c = std.f64.floor(std.f64.max(l, 0.0)) + 1.0
+    while c <= w && c <= r {
+        let y = cv_cross(pa, ya, pb, yb, c)
+        cv_put(mut span, c.to_u64() - 1, y)
+        if c < w && c < r { cv_put(mut span, c.to_u64(), y) }
+        c += 1.0
+    }
+}
+
+/// Any series: follows the line in file order. A sorted series starts one point before the window and stops one after.
+priv fn cv_walk(s: Series, vals: [f32], n: u64, axis: XAxis, m: CvCols, log: bool, mut out: Env) -> CvSeen {
+    let a: u64 = 0
+    let b = n
+    if s.sorted_on(axis) && (axis is .Step || std.f64.is_finite(s.wall(0))) {
+        let f = cv_first(s, axis, m, n, 0.0)
+        a = if f > 0 { f - 1 } else { 0u64 }
+        b = std.num.min(cv_first(s, axis, m, n, m.w), n - 1) + 1
+    }
+    let xs: Vec<f64> = []
+    s.decode_x(axis, a, b, mut xs)
+    let seen = CvSeen {}
+    let have = false
+    let pp: f64 = 0.0
+    let py: f64 = 0.0
+    for i in a..b {
+        let p = cv_col(m, xs[i - a])
+        if !std.f64.is_finite(p) { have = false; continue }
+        let v = vals[i]
+        let inside = p >= 0.0 && p < m.w
+        if !cv_drawable(v, log) {
+            if inside && !std.f32.is_finite(v) {
+                let c = p.to_u32()
+                let k = out.bad_x.len()
+                if k == 0 || out.bad_x[k - 1] != c { out.bad_x.push(c) }
+            }
+            have = false
+            continue
+        }
+        let y = cv_y(v, log)
+        if inside {
+            seen = CvSeen { n: seen.n + 1, col: p.to_u64(), y: y.to_f32() }
+            cv_put(mut out.span, seen.col, seen.y)
+        }
+        if have { cv_segment(mut out.span, m.w, pp, py, p, y) }
+        have = true
+        pp = p
+        py = y
+    }
+    if !s.sorted_on(axis) {
+        out.bad_x.sort_unstable()
+        out.bad_x.dedup()
+    }
+    seen
+}
+
+/// Raw extremes of the drawable values in one column.
+@derive(Copy)
+priv struct CvRange { lo: f32, hi: f32, n: u64, bad: bool }
+
+priv fn cv_range(vals: [f32], a: u64, b: u64, log: bool) -> CvRange {
+    if b - a >= 8 {
+        let z = std.simd.f32x4.splat(0.0f32)
+        let vl = std.simd.f32x4.load_slice(vals, a)
+        let vh = vl
+        let acc = std.simd.f32x4.mul(vl, z)
+        let i = a + 4
+        while i + 4 <= b {
+            let v = std.simd.f32x4.load_slice(vals, i)
+            vl = std.simd.f32x4.min(vl, v)
+            vh = std.simd.f32x4.max(vh, v)
+            acc = std.simd.f32x4.fma(v, z, acc)
+            i += 4
+        }
+        // The last four again, overlapping: min and max do not mind.
+        let t = std.simd.f32x4.load_slice(vals, b - 4)
+        vl = std.simd.f32x4.min(vl, t)
+        vh = std.simd.f32x4.max(vh, t)
+        acc = std.simd.f32x4.fma(t, z, acc)
+        let lo = std.simd.f32x4.reduce_min(vl)
+        if std.simd.f32x4.reduce_add(acc) == 0.0 && (!log || lo > 0.0) {
+            return CvRange { lo, hi: std.simd.f32x4.reduce_max(vh), n: b - a, bad: false }
+        }
+    }
+    let r = CvRange { lo: std.f32.INFINITY, hi: std.f32.NEG_INFINITY, n: 0, bad: false }
+    for i in a..b {
+        let v = vals[i]
+        if !cv_drawable(v, log) { if !std.f32.is_finite(v) { r.bad = true }; continue }
+        r.n += 1
+        if v < r.lo { r.lo = v }
+        if v > r.hi { r.hi = v }
+    }
+    r
+}
+
+/// Evenly spaced steps: each column's index range is computed directly, then scanned four values at a time.
+priv fn cv_regular(s: Series, r: StepRun, vals: [f32], n: u64, m: CvCols, log: bool, mut out: Env) -> CvSeen {
+    let cols = m.w.to_u64()
+    let seen = CvSeen {}
+    let a: u64 = 0
+    for c in 0..=cols {
+        let b = cv_first_regular(s, r, m, n, c.to_f64())
+        if c > 0 && b > a {
+            let g = cv_range(vals, a, b, log)
+            if g.bad { out.bad_x.push((c - 1).to_u32()) }
+            if g.n > 0 {
+                let lo = cv_y(g.lo, log).to_f32()
+                cv_put(mut out.span, c - 1, lo)
+                cv_put(mut out.span, c - 1, cv_y(g.hi, log).to_f32())
+                seen = CvSeen { n: seen.n + g.n, col: c - 1, y: lo }
+            }
+        }
+        a = b
+        if b == 0 { continue }
+        if b == n { if c > 0 { break }; continue }
+        if !cv_drawable(vals[b - 1], log) || !cv_drawable(vals[b], log) { continue }
+        let pa = cv_col(m, s.step(b - 1).to_f64())
+        let pb = cv_col(m, s.step(b).to_f64())
+        if !std.f64.is_finite(pa) || !std.f64.is_finite(pb) { continue }
+        let y = cv_cross(pa, cv_y(vals[b - 1], log), pb, cv_y(vals[b], log), c.to_f64())
+        if c > 0 { cv_put(mut out.span, c - 1, y) }
+        if c < cols { cv_put(mut out.span, c, y) }
+    }
+    seen
+}
+
+/// Resets `out` to `cols` empty columns, reusing its memory.
+priv fn cv_blank(mut out: Env, cols: u64) {
+    out.bad_x.clear()
+    cv_sized(mut out.span, cols * 2)
+    for c in 0..cols {
+        out.span[c * 2] = std.f32.INFINITY
+        out.span[c * 2 + 1] = std.f32.NEG_INFINITY
+    }
+}
+
+priv fn cv_empty(e: Env, col: u64) -> bool { e.span[col * 2] > e.span[col * 2 + 1] }
+
+/// Fills in `lo` and `hi`, and gives empty columns the contract's finite markers.
+priv fn cv_finish(mut out: Env) {
+    let none = Env {}
+    let lo = std.f32.INFINITY
+    let hi = std.f32.NEG_INFINITY
+    for c in 0..out.span.len() / 2 {
+        if cv_empty(out, c) {
+            out.span[c * 2] = none.lo
+            out.span[c * 2 + 1] = none.hi
+            continue
+        }
+        if out.span[c * 2] < lo { lo = out.span[c * 2] }
+        if out.span[c * 2 + 1] > hi { hi = out.span[c * 2 + 1] }
+    }
+    out.lo = if lo > hi { none.lo } else { lo }
+    out.hi = if lo > hi { none.hi } else { hi }
+}
+
 /// Extents of the polyline through (x_at(i), vals[i]) inside each of `w` columns.
-pub fn envelope(_s: Series, _vals: [f32], _vp: Viewport, _w: u32, mut _out: Env) {}
+pub fn envelope(s: Series, vals: [f32], vp: Viewport, w: u32, mut out: Env) {
+    let cols = w.to_u64()
+    cv_blank(mut out, cols)
+    let n = std.num.min(s.len(), vals.len())
+    let m = CvCols { x0: vp.x0, w: w.to_f64(), span: vp.x1 - vp.x0 }
+    if n > 0 && cols > 0 && m.span > 0.0 && std.f64.is_finite(m.span) {
+        let log = vp.yscale is .Log10
+        let run = if vp.xaxis is .Step && s.steps_sorted { s.stride() } else { Option<StepRun>.None }
+        let seen = match run {
+            .Some(r) => cv_regular(s, r, vals, n, m, log, mut out)
+            .None => cv_walk(s, vals, n, vp.xaxis, m, log, mut out)
+        }
+        // A lone point becomes a dot, unless its line already shows in a column next to it.
+        let alone = (seen.col == 0 || cv_empty(out, seen.col - 1)) && (seen.col + 1 >= cols || cv_empty(out, seen.col + 1))
+        if seen.n == 1 && alone {
+            let from = if seen.col > 3 { seen.col - 3 } else { 0u64 }
+            for c in from..std.num.min(seen.col + 4, cols) { cv_put(mut out.span, c, seen.y) }
+        }
+    }
+    cv_finish(mut out)
+}
+
+priv fn cv_stale(c: Curve, s: Series, w: f64) -> bool {
+    c.smooth_rev != s.rev || c.smooth_w != w || c.smooth.len() != s.len()
+}
+
+/// Smooths every stale curve of one group of at most four.
+priv fn cv_smooth(mut cs: [Curve], s: RunStore, plots: [Plot], w: f64) {
+    // Index of each stale curve's series, or `none`.
+    let none = std.u64.MAX
+    let at: [u64; 4] = [none, none, none, none]
+    let four = cs.len() == 4 && w != 1.0
+    for i in 0..cs.len() {
+        match s.series_ix(cs[i].run, plots[cs[i].plot.to_u64()].tag) {
+            .Some(l) => if cv_stale(cs[i], s.runs[cs[i].run.ix.to_u64()].data.series[l], w) { at[i] = l }
+            .None => { cs[i].smooth.clear(); cs[i].smooth_rev = 0 }
+        }
+        if at[i] == none { four = false }
+    }
+    if four {
+        let a: [f32] = s.runs[cs[0].run.ix.to_u64()].data.series[at[0]].vals
+        let b: [f32] = s.runs[cs[1].run.ix.to_u64()].data.series[at[1]].vals
+        let c: [f32] = s.runs[cs[2].run.ix.to_u64()].data.series[at[2]].vals
+        let d: [f32] = s.runs[cs[3].run.ix.to_u64()].data.series[at[3]].vals
+        four = a.len() == b.len() && a.len() == c.len() && a.len() == d.len()
+        if four { four = !(cv_constant(a) || cv_constant(b) || cv_constant(c) || cv_constant(d)) }
+        if four { four = cv_all_finite(a) && cv_all_finite(b) && cv_all_finite(c) && cv_all_finite(d) }
+        if four { cv_ema4(mut cs, a, b, c, d, w) }
+    }
+    for i in 0..cs.len() {
+        if at[i] == none { continue }
+        let run = cs[i].run.ix.to_u64()
+        if !four { ema(s.runs[run].data.series[at[i]].vals, w, mut cs[i].smooth) }
+        cs[i].smooth_rev = s.runs[run].data.series[at[i]].rev
+        cs[i].smooth_w = w
+    }
+}
+
+priv fn cv_extents(mut c: Curve, s: RunStore, p: Plot, smoothed: bool, ghosts: bool) {
+    match s.series_ix(c.run, p.tag) {
+        .Some(l) => {
+            let run = c.run.ix.to_u64()
+            if smoothed {
+                envelope(s.runs[run].data.series[l], c.smooth, p.vp, p.w, mut c.line)
+            } else {
+                envelope(s.runs[run].data.series[l], s.runs[run].data.series[l].vals, p.vp, p.w, mut c.line)
+            }
+            if ghosts { envelope(s.runs[run].data.series[l], s.runs[run].data.series[l].vals, p.vp, p.w, mut c.ghost) }
+        }
+        .None => {
+            envelope(Series {}, [], p.vp, p.w, mut c.line)
+            if ghosts { envelope(Series {}, [], p.vp, p.w, mut c.ghost) }
+        }
+    }
+    if !ghosts { cv_blank(mut c.ghost, 0); cv_finish(mut c.ghost) }
+}
+
 /// Refreshes smoothing (when stale), `line`, and `ghost` for every curve, in one parallel pass.
-pub fn curves_update(mut _cs: [Curve], _s: RunStore, _plots: [Plot], _smooth: f64, _ghosts: bool) needs { std.tasks.Tasks } {}
+pub fn curves_update(mut cs: [Curve], s: RunStore, plots: [Plot], smooth: f64, ghosts: bool) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut cs, 4) { _, mut c =>
+        if smooth != 0.0 { cv_smooth(mut c, s, plots, smooth) }
+        for i in 0..c.len() { cv_extents(mut c[i], s, plots[c[i].plot.to_u64()], smooth != 0.0, ghosts) }
+    }
+}
+
 /// Y range that fits every curve of plot `plot`, with 5% padding; raw values, also on a log axis.
-pub fn fit_y(_cs: [Curve], _plot: u32, _scale: YScale) -> (f64, f64) { (0.0, 1.0) }
-pub fn to_px(_vp: Viewport, _w: u32, _h: u32, _x: f64, _y: f64) -> Option<Px> { .None }
-pub fn from_px(_vp: Viewport, _w: u32, _h: u32, _p: Px) -> (f64, f64) { (0.0, 0.0) }
-pub fn nearest(_s: Series, _axis: XAxis, _x: f64) -> Option<u64> { .None }
-pub fn ticks(_lo: f64, _hi: f64, _max_n: u64, _scale: YScale, mut _out: Vec<f64>) {}
+/// Ghosts do not count, as in TensorBoard, so the range holds still when they are hidden during a drag.
+pub fn fit_y(cs: [Curve], plot: u32, scale: YScale) -> (f64, f64) {
+    let lo = std.f64.INFINITY
+    let hi = std.f64.NEG_INFINITY
+    for i in 0..cs.len() {
+        if cs[i].plot != plot || cs[i].line.lo > cs[i].line.hi { continue }
+        lo = std.f64.min(lo, cs[i].line.lo.to_f64())
+        hi = std.f64.max(hi, cs[i].line.hi.to_f64())
+    }
+    let log = scale is .Log10
+    if lo > hi { return if log { (0.1, 1.0) } else { (0.0, 1.0) } }
+    let pad = (hi - lo) * 0.05
+    if !(lo - pad < lo && hi + pad > hi) {
+        // A flat line: a third of a decade, or 5% of the value, on each side.
+        pad = if log { 0.3 } else if lo == 0.0 { 1.0 } else { std.f64.abs(lo) * 0.05 }
+    }
+    if log { (std.f64.pow(10.0, lo - pad), std.f64.pow(10.0, hi + pad)) } else { (lo - pad, hi + pad) }
+}
+
+/// Bottom and top of the window in axis units; `.None` when the window has no height or no logarithm.
+priv fn cv_y_axis(vp: Viewport) -> Option<(f64, f64)> {
+    let log = vp.yscale is .Log10
+    if log && !(vp.y0 > 0.0) { return .None }
+    let a = if log { std.f64.log10(vp.y0) } else { vp.y0 }
+    let b = if log { std.f64.log10(vp.y1) } else { vp.y1 }
+    if b > a && std.f64.is_finite(b - a) { .Some((a, b)) } else { .None }
+}
+
+/// `.None` when the point has no position: an empty window, a non-finite value, or `y <= 0` on a log axis.
+/// A point outside the window still has one, outside `0..w` or `0..h`.
+pub fn to_px(vp: Viewport, w: u32, h: u32, x: f64, y: f64) -> Option<Px> {
+    let .Some(r) = cv_y_axis(vp) else { return .None }
+    if w == 0u32 || h == 0u32 || !(vp.x1 > vp.x0) { return .None }
+    if vp.yscale is .Log10 && !(y > 0.0) { return .None }
+    let v = if vp.yscale is .Log10 { std.f64.log10(y) } else { y }
+    let p = Px {
+        x: cv_col(CvCols { x0: vp.x0, w: w.to_f64(), span: vp.x1 - vp.x0 }, x).to_f32(),
+        y: ((r.1 - v) * h.to_f64() / (r.1 - r.0)).to_f32(),
+    }
+    if std.f32.is_finite(p.x) && std.f32.is_finite(p.y) { .Some(p) } else { .None }
+}
+
+/// The inverse of `to_px`. An empty window or plot gives its own lower corner.
+pub fn from_px(vp: Viewport, w: u32, h: u32, p: Px) -> (f64, f64) {
+    let x = if w == 0u32 { vp.x0 } else { vp.x0 + p.x.to_f64() / w.to_f64() * (vp.x1 - vp.x0) }
+    if h == 0u32 { return (x, vp.y0) }
+    let .Some(r) = cv_y_axis(vp) else { return (x, vp.y0) }
+    let v = r.1 - p.y.to_f64() / h.to_f64() * (r.1 - r.0)
+    (x, if vp.yscale is .Log10 { std.f64.pow(10.0, v) } else { v })
+}
+
+/// The point closest to `x`; the earliest one when several are equally close.
+pub fn nearest(s: Series, axis: XAxis, x: f64) -> Option<u64> {
+    let n = s.len()
+    if n == 0 || !std.f64.is_finite(x) { return .None }
+    if s.sorted_on(axis) && (axis is .Step || std.f64.is_finite(s.wall(0))) {
+        let m = CvCols { x0: 0.0, w: 1.0, span: 1.0 }
+        let i = cv_first(s, axis, m, n, x)
+        if i == 0 { return .Some(0) }
+        let left = s.x_at(i - 1, axis)
+        if i < n && s.x_at(i, axis) - x < x - left { return .Some(i) }
+        return .Some(cv_first(s, axis, m, n, left))
+    }
+    let xs: Vec<f64> = []
+    s.decode_x(axis, 0, n, mut xs)
+    let best = std.f64.INFINITY
+    let at: Option<u64> = .None
+    for i in 0..n {
+        let d = std.f64.abs(xs[i] - x)
+        if d < best { best = d; at = .Some(i) }
+    }
+    at
+}
+
+/// `m * 10^e`. Negative powers divide by an exact power, so 3 tenths is the literal 0.3.
+priv fn cv_dec(m: f64, e: i64) -> f64 {
+    let p: f64 = 1.0
+    for _ in 0..(if e < 0 { -e } else { e }) { p = p * 10.0 }
+    if e < 0 { m / p } else { m * p }
+}
+
+/// At most `max_n` multiples of 1, 2, or 5 times a power of ten.
+priv fn cv_ticks_linear(lo: f64, hi: f64, max_n: u64, mut out: Vec<f64>) {
+    let raw = (hi - lo) / max_n.to_f64()
+    // Below this the powers of ten overflow; such a range has no readable labels anyway.
+    if !(raw > 1.0e-300) || !std.f64.is_finite(raw) { out.push(lo); return }
+    // One size finer than needed, then coarser until the count fits.
+    let e = std.f64.floor(std.f64.log10(raw)).to_i64()
+    let m: f64 = 1.0
+    while true {
+        let k = std.f64.ceil(lo / cv_dec(m, e))
+        if cv_dec((k - 1.0) * m, e) >= lo { k -= 1.0 }
+        if cv_dec(k * m, e) < lo { k += 1.0 }
+        out.clear()
+        for j in 0..=max_n {
+            // Adding zero turns -0 into 0.
+            let v = cv_dec((k + j.to_f64()) * m, e) + 0.0
+            if v > hi { break }
+            if out.is_empty() || v > out[out.len() - 1] { out.push(v) }
+        }
+        if out.len() <= max_n { return }
+        if m == 5.0 { m = 1.0; e += 1 } else { m = if m == 1.0 { 2.0 } else { 5.0 } }
+    }
+}
+
+pub fn ticks(lo: f64, hi: f64, max_n: u64, scale: YScale, mut out: Vec<f64>) {
+    out.clear()
+    if max_n == 0 || !(hi >= lo) || !std.f64.is_finite(lo) || !std.f64.is_finite(hi) { return }
+    let log = scale is .Log10
+    if log && !(lo > 0.0) { return }
+    if lo == hi { out.push(lo); return }
+    if log {
+        let from = std.f64.floor(std.f64.log10(lo)).to_i64() - 1
+        let to = std.f64.ceil(std.f64.log10(hi)).to_i64() + 1
+        let decades: u64 = 0
+        for e in from..=to {
+            for m in [1.0f64, 2.0, 5.0] {
+                let v = cv_dec(m, e)
+                if v < lo || v > hi { continue }
+                out.push(v)
+                if m == 1.0 { decades += 1 }
+            }
+        }
+        if out.len() >= 2 && out.len() <= max_n { return }
+        let dense = out.len() > max_n
+        out.clear()
+        if dense && decades > 0 {
+            let every = ((decades + max_n - 1) / max_n).to_i64()
+            for e in from..=to {
+                let v = cv_dec(1.0, e)
+                if e % every == 0 && v >= lo && v <= hi { out.push(v) }
+            }
+            if !out.is_empty() { return }
+        }
+    }
+    cv_ticks_linear(lo, hi, max_n, mut out)
+}

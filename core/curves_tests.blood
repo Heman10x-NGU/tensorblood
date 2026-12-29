@@ -1,0 +1,492 @@
+namespace tb_core
+
+fn cv_rng(mut s: u64) -> u64 { s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); s >> 20 }
+/// Uniform in `[0, 1)`.
+fn cv_unit(mut s: u64) -> f64 { (cv_rng(mut s) % 1000003).to_f64() / 1000003.0 }
+fn cv_nan() -> f32 { std.f64.NAN.to_f32() }
+fn cv_near(a: f64, b: f64, rel: f64) -> bool { std.f64.abs(a - b) <= rel * std.f64.max(std.f64.abs(a), std.f64.abs(b)) }
+fn cv_bits(a: f32, b: f32) -> bool { a == b || (std.f32.is_finite(a) == std.f32.is_finite(b) && a != a && b != b) }
+fn cv_series(steps: [i64], vals: [f32]) -> Series {
+    let s = Series {}
+    for i in 0..steps.len() { s.push(steps[i], 1000.0 + i.to_f64(), vals[i]) }
+    s
+}
+fn cv_vp(x0: f64, x1: f64) -> Viewport { Viewport { x0, x1, y0: 0.0, y1: 1.0 } }
+
+/// Direct transcription of the smoothing rule, without the constant-series shortcut.
+fn cv_ref_ema(vals: [f32], w: f64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let last: f64 = 0.0
+    let k: f64 = 0.0
+    for v in vals {
+        let y = v.to_f64()
+        if y != y || y - y != 0.0 { out.push(v); continue }
+        last = last * w + (1.0 - w) * y
+        k += 1.0
+        out.push((last / (if w == 1.0 { 1.0 } else { 1.0 - std.f64.pow(w, k) })).to_f32())
+    }
+    out
+}
+
+/// The slow, obvious envelope: every column looks at every point and every segment.
+fn cv_ref_env(s: Series, vals: [f32], vp: Viewport, w: u64) -> Env {
+    let n = s.len()
+    let log = vp.yscale is .Log10
+    let e = Env {}
+    let ps: Vec<f64> = []
+    let ys: Vec<f64> = []
+    let ok: Vec<bool> = []
+    for i in 0..n {
+        ps.push((s.x_at(i, vp.xaxis) - vp.x0) * w.to_f64() / (vp.x1 - vp.x0))
+        ok.push(std.f32.is_finite(vals[i]) && (!log || vals[i] > 0.0))
+        ys.push(if log && ok[i] { std.f64.log10(vals[i].to_f64()) } else { vals[i].to_f64() })
+    }
+    let visible: u64 = 0
+    let dot: u64 = 0
+    for c in 0..w {
+        let l = c.to_f64()
+        let r = l + 1.0
+        let lo = std.f64.INFINITY
+        let hi = std.f64.NEG_INFINITY
+        let bad = false
+        if vp.x1 > vp.x0 {
+            for i in 0..n {
+                if ps[i] >= l && ps[i] < r {
+                    if ok[i] { visible += 1; dot = i; lo = std.f64.min(lo, ys[i]); hi = std.f64.max(hi, ys[i]) }
+                    else if !std.f32.is_finite(vals[i]) { bad = true }
+                }
+                if i == 0 || !ok[i] || !ok[i - 1] || ps[i] == ps[i - 1] { continue }
+                let a = std.f64.max(l, std.f64.min(ps[i - 1], ps[i]))
+                let b = std.f64.min(r, std.f64.max(ps[i - 1], ps[i]))
+                if !(a < b) { continue }
+                for p in [a, b] {
+                    let t = (p - ps[i - 1]) / (ps[i] - ps[i - 1])
+                    let y = ys[i - 1] * (1.0 - t) + ys[i] * t
+                    lo = std.f64.min(lo, y)
+                    hi = std.f64.max(hi, y)
+                }
+            }
+        }
+        e.span.push(lo.to_f32())
+        e.span.push(hi.to_f32())
+        if bad { e.bad_x.push(c.to_u32()) }
+    }
+    let at = if visible == 1 { std.f64.floor(ps[dot]).to_u64() } else { 0u64 }
+    let joined = visible == 1 && ((at > 0 && e.span[at * 2 - 2] <= e.span[at * 2 - 1]) || (at + 1 < w && e.span[at * 2 + 2] <= e.span[at * 2 + 3]))
+    if visible == 1 && !joined {
+        for c in 0..w {
+            let away = c.to_f64() - std.f64.floor(ps[dot])
+            if away < -3.0 || away > 3.0 { continue }
+            e.span[c * 2] = std.f64.min(e.span[c * 2].to_f64(), ys[dot]).to_f32()
+            e.span[c * 2 + 1] = std.f64.max(e.span[c * 2 + 1].to_f64(), ys[dot]).to_f32()
+        }
+    }
+    let lo = std.f32.INFINITY
+    let hi = std.f32.NEG_INFINITY
+    for c in 0..w {
+        if e.span[c * 2] < lo { lo = e.span[c * 2] }
+        if e.span[c * 2 + 1] > hi { hi = e.span[c * 2 + 1] }
+    }
+    e.lo = lo
+    e.hi = hi
+    e
+}
+/// Same empty columns, same bad columns, and the same extents up to `tol`.
+fn cv_same_env(a: Env, b: Env, tol: f64) -> bool {
+    if a.span.len() != b.span.len() || a.bad_x != b.bad_x { return false }
+    if (a.lo > a.hi) != (b.lo > b.hi) { return false }
+    if a.lo <= a.hi && (std.f64.abs(a.lo.to_f64() - b.lo.to_f64()) > tol || std.f64.abs(a.hi.to_f64() - b.hi.to_f64()) > tol) { return false }
+    for c in 0..a.span.len() / 2 {
+        let empty = a.span[c * 2] > a.span[c * 2 + 1]
+        if empty != (b.span[c * 2] > b.span[c * 2 + 1]) { return false }
+        if empty { continue }
+        if std.f64.abs(a.span[c * 2].to_f64() - b.span[c * 2].to_f64()) > tol { return false }
+        if std.f64.abs(a.span[c * 2 + 1].to_f64() - b.span[c * 2 + 1].to_f64()) > tol { return false }
+    }
+    true
+}
+
+test "cv_ema matches a direct loop" {
+    let r: u64 = 5
+    let vals: Vec<f32> = []
+    for i in 0..500u64 { vals.push(if i == 200 || i == 201 { cv_nan() } else if i == 300 { std.f32.INFINITY } else { (cv_unit(mut r) * 4.0 - 1.0).to_f32() }) }
+    let out: Vec<f32> = [9.0, 9.0]
+    for w in [0.0f64, 0.6, 0.999] {
+        ema(vals, w, mut out)
+        let want = cv_ref_ema(vals, w)
+        assert out.len() == 500
+        for i in 0..500u64 { assert cv_bits(out[i], want[i]) || cv_near(out[i].to_f64(), want[i].to_f64(), 1.0e-6) }
+        assert out[200] != out[200] && out[300] == std.f32.INFINITY
+        if w == 0.0 { for i in 0..500u64 { assert cv_bits(out[i], vals[i]) } }
+    }
+    ema([], 0.6, mut out)
+    assert out.is_empty()
+}
+test "cv_ema by hand, constant, and weight one" {
+    let out: Vec<f32> = []
+    // 0.5*1/0.5 = 1, then (0.25 + 1.5)/0.75
+    ema([1.0, 3.0], 0.5, mut out)
+    assert out[0] == 1.0 && cv_near(out[1].to_f64(), 7.0 / 3.0, 1.0e-7)
+    for w in [0.0f64, 0.6, 0.999, 1.0] {
+        ema([0.1, 0.1, 0.1, 0.1, 0.1], w, mut out)
+        assert out.len() == 5
+        for v in out { assert v == 0.1 }
+    }
+    ema([1.0, 3.0], 1.0, mut out)
+    assert out[0] == 0.0 && out[1] == 0.0
+}
+
+/// A store with one tag and `runs` runs, plus one curve for each.
+fn cv_store(runs: u64, n: u64, seed: u64) -> RunStore {
+    let s = RunStore.new()
+    let r = seed
+    for k in 0..runs {
+        let id = s.reserve_run("run${k}")
+        let d = RunData.new()
+        let t = d.tag(std.bytes.of_str("loss"))
+        for i in 0..n { d.push(t, (i * 10).to_i64(), 1000.0 + i.to_f64(), (cv_unit(mut r) * 3.0 - 1.0).to_f32()) }
+        s.fill(id, move d)
+    }
+    s
+}
+fn cv_curves(runs: u64) -> Vec<Curve> {
+    let cs: Vec<Curve> = []
+    for k in 0..runs { cs.push(Curve { plot: 0u32, run: RunId { ix: k.to_u32() }, rgb: 0u32 }) }
+    cs
+}
+fn cv_plot(x1: f64) -> Plot { Plot { tag: TagId { ix: 0u32 }, vp: cv_vp(0.0, x1), w: 50u32, h: 40u32 } }
+
+test "cv_curves_update four lanes agree with ema" {
+    provide { std.tasks.PoolTasks } {
+        // 7 curves: one full group of four and one of three. Then break equal length, finiteness, and variation.
+        for kind in 0..4u64 {
+            let s = cv_store(7, 400, 3 + kind)
+            if kind == 1 { s.runs[2].data.push(0u32, 4000, 2000.0, 1.0) }
+            if kind == 2 { s.runs[1].data.series[0].vals[50] = cv_nan() }
+            if kind == 3 { for i in 0..400u64 { s.runs[3].data.series[0].vals[i] = 0.1 } }
+            let plots = [cv_plot(4000.0)]
+            for w in [0.6f64, 0.999, 1.0] {
+                let cs = cv_curves(7)
+                curves_update(mut cs, s, plots, w, true)
+                let want: Vec<f32> = []
+                for k in 0..7u64 {
+                    ema(s.runs[k].data.series[0].vals, w, mut want)
+                    assert cs[k].smooth.len() == want.len() && cs[k].smooth_rev == s.runs[k].data.series[0].rev && cs[k].smooth_w == w
+                    for i in 0..want.len() { assert cv_bits(cs[k].smooth[i], want[i]) || cv_near(cs[k].smooth[i].to_f64(), want[i].to_f64(), 1.0e-6) }
+                    let line = Env {}
+                    let ghost = Env {}
+                    envelope(s.runs[k].data.series[0], want, plots[0].vp, 50u32, mut line)
+                    envelope(s.runs[k].data.series[0], s.runs[k].data.series[0].vals, plots[0].vp, 50u32, mut ghost)
+                    assert cv_same_env(cs[k].line, line, 1.0e-5) && cv_same_env(cs[k].ghost, ghost, 0.0)
+                }
+            }
+        }
+    }
+}
+test "cv_curves_update smooths only what changed" {
+    provide { std.tasks.PoolTasks } {
+        let s = cv_store(5, 100, 8)
+        let plots = [cv_plot(2000.0)]
+        let cs = cv_curves(5)
+        curves_update(mut cs, s, plots, 0.6, true)
+        // A planted value survives only when nothing is recomputed.
+        for k in 0..5u64 { cs[k].smooth[0] = 77.0 }
+        curves_update(mut cs, s, plots, 0.6, true)
+        for k in 0..5u64 { assert cs[k].smooth[0] == 77.0 && cs[k].line.hi == 77.0 }
+        // Append to one run, purge another: only those two change.
+        s.runs[1].data.push(0u32, 1000, 1100.0, 2.0)
+        s.runs[4].data.purge_from(500, .None)
+        curves_update(mut cs, s, plots, 0.6, true)
+        assert cs[0].smooth[0] == 77.0 && cs[2].smooth[0] == 77.0 && cs[3].smooth[0] == 77.0
+        assert cs[1].smooth.len() == 101 && cs[1].smooth[0] != 77.0
+        assert cs[4].smooth.len() == 50 && cs[4].smooth[0] != 77.0
+        // Purge, then append back to the same length with other values.
+        cs[4].smooth[0] = 77.0
+        s.runs[4].data.purge_from(490, .None)
+        s.runs[4].data.push(0u32, 490, 1100.0, 50.0)
+        curves_update(mut cs, s, plots, 0.6, true)
+        assert cs[4].smooth.len() == 50 && cs[4].smooth[0] != 77.0 && cs[4].ghost.hi == 50.0
+        // Another weight recomputes; weight 0 draws the raw values.
+        curves_update(mut cs, s, plots, 0.9, true)
+        for k in 0..5u64 { assert cs[k].smooth[0] != 77.0 }
+        curves_update(mut cs, s, plots, 0.0, false)
+        for k in 0..5u64 {
+            let raw = Env {}
+            envelope(s.runs[k].data.series[0], s.runs[k].data.series[0].vals, plots[0].vp, 50u32, mut raw)
+            assert cv_same_env(cs[k].line, raw, 0.0)
+            assert cs[k].ghost.span.is_empty() && cs[k].ghost.bad_x.is_empty() && cs[k].ghost.lo > cs[k].ghost.hi
+        }
+    }
+}
+test "cv_curves_update handles a missing tag and an empty list" {
+    provide { std.tasks.PoolTasks } {
+        let s = cv_store(4, 20, 1)
+        let id = s.reserve_run("not loaded")
+        let cs = cv_curves(5)
+        curves_update(mut cs, s, [cv_plot(200.0)], 0.6, true)
+        assert id.ix == 4u32 && cs[4].line.span.len() == 100 && cs[4].ghost.span.len() == 100 && cs[4].line.lo > cs[4].line.hi
+        assert cs[3].line.lo <= cs[3].line.hi
+        let none: Vec<Curve> = []
+        curves_update(mut none, s, [], 0.6, true)
+        assert none.is_empty()
+    }
+}
+
+test "cv_envelope matches brute force on random input" {
+    let r: u64 = 2026
+    let e = Env {}
+    let regular: u64 = 0
+    let bad: u64 = 0
+    let dots: u64 = 0
+    let blank: u64 = 0
+    for case in 0..1200u64 {
+        let kind = case % 6
+        let sizes: [u64; 8] = [0, 1, 2, 3, 9, 40, 200, 700]
+        let n = sizes[cv_rng(mut r) % 8]
+        let s = Series {}
+        let step = (cv_rng(mut r) % 50).to_i64() - 25
+        let stride = (cv_rng(mut r) % 12).to_i64() + 1
+        let wall: f64 = 1.7e9
+        // How often a value is NaN, infinite, zero, or negative: never, sometimes, always NaN.
+        let dirt = cv_rng(mut r) % 4
+        for i in 0..n {
+            let q = cv_rng(mut r)
+            step = match kind {
+                0 | 1 => step + stride
+                2 => step + (q % 9).to_i64() + 1
+                3 => step + (q % 3).to_i64()
+                4 => if q % 20 == 0 { step - 30 } else { step + stride }
+                _ => (q % 300).to_i64()
+            }
+            wall += (q % 100).to_f64() * 0.25
+            if kind == 4 && q % 20 == 0 { wall -= 60.0 }
+            let v = (cv_unit(mut r) * 20.0 - (if dirt == 1 { 4.0 } else { -0.01 })).to_f32()
+            if dirt == 3 && case % 5 == 0 { v = cv_nan() }
+            else if dirt >= 2 && q % 11 == 0 { v = if q % 2 == 0 { cv_nan() } else if q % 3 == 0 { std.f32.INFINITY } else { std.f32.NEG_INFINITY } }
+            s.push(step, wall, v)
+        }
+        let axis = if case % 3 == 0 { XAxis.Relative } else if case % 7 == 0 { XAxis.Wall } else { XAxis.Step }
+        let scale = if case % 4 == 1 { YScale.Log10 } else { YScale.Linear }
+        let widths: [u64; 6] = [1, 7, 16, 61, 200, 333]
+        let w = widths[cv_rng(mut r) % 6]
+        // Whole range, then random windows: inside, overlapping, and off to the side.
+        let lo = std.f64.INFINITY
+        let hi = std.f64.NEG_INFINITY
+        for i in 0..n { lo = std.f64.min(lo, s.x_at(i, axis)); hi = std.f64.max(hi, s.x_at(i, axis)) }
+        if n == 0 { lo = 0.0; hi = 10.0 }
+        let size = std.f64.max(hi - lo, 1.0e-3)
+        let vp = Viewport { x0: lo, x1: hi, y0: 0.1, y1: 1.0, xaxis: axis, yscale: scale }
+        let how = cv_rng(mut r) % 5
+        if how == 1 { vp.x0 = lo + size * (cv_unit(mut r) * 1.6 - 0.3); vp.x1 = vp.x0 + size * cv_unit(mut r) * 0.3 }
+        if how == 2 { vp.x0 = lo - size * cv_unit(mut r); vp.x1 = hi + size * cv_unit(mut r) + 1.0 }
+        if how == 3 { vp.x0 = std.f64.floor(lo + size * cv_unit(mut r)); vp.x1 = vp.x0 + w.to_f64() }
+        if how == 4 && case % 9 == 0 { vp.x1 = vp.x0 }
+        envelope(s, s.vals, vp, w.to_u32(), mut e)
+        let want = cv_ref_env(s, s.vals, vp, w)
+        assert cv_same_env(e, want, 2.0e-5)
+        if axis is .Step && s.stride() is .Some(_) && s.steps_sorted { regular += 1 }
+        if !e.bad_x.is_empty() { bad += 1 }
+        if e.lo == e.hi { dots += 1 }
+        if e.lo > e.hi { blank += 1 }
+    }
+    // The random mix really reached each kind of case.
+    assert regular > 100 && bad > 100 && dots > 20 && blank > 50
+}
+test "cv_envelope fast path and walk agree exactly" {
+    let r: u64 = 99
+    for case in 0..300u64 {
+        let s = Series {}
+        let stride = (cv_rng(mut r) % 30).to_i64() + 1
+        let n = 2 + cv_rng(mut r) % 3000
+        for i in 0..n {
+            let q = cv_rng(mut r)
+            s.push(i.to_i64() * stride - 100, 0.0, if case % 3 == 0 && q % 97 == 0 { cv_nan() } else { (cv_unit(mut r) * 9.0 - (if case % 2 == 0 { 1.0 } else { -0.5 })).to_f32() })
+        }
+        let .Some(run) = s.stride() else { assert false; return }
+        let len = (n.to_i64() * stride).to_f64()
+        let m = CvCols { x0: -100.0 + len * (cv_unit(mut r) - 0.3), w: 400.0, span: len * (cv_unit(mut r) + 0.001) }
+        for log in [false, true] {
+            let a = Env {}
+            let b = Env {}
+            cv_blank(mut a, 400)
+            cv_blank(mut b, 400)
+            let sa = cv_regular(s, run, s.vals, n, m, log, mut a)
+            let sb = cv_walk(s, s.vals, n, .Step, m, log, mut b)
+            assert sa.n == sb.n && a.span == b.span && a.bad_x == b.bad_x
+        }
+    }
+}
+test "cv_envelope small cases by hand" {
+    let e = Env {}
+    // Line from (0, 0) to (4, 4) over 4 columns: each column spans one unit.
+    let s = cv_series([0, 4], [0.0, 4.0])
+    envelope(s, s.vals, cv_vp(0.0, 4.0), 4u32, mut e)
+    assert e.span == [0.0f32, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0] && e.lo == 0.0 && e.hi == 4.0
+    // Zoomed between the two points: the line still shows.
+    envelope(s, s.vals, cv_vp(1.0, 3.0), 2u32, mut e)
+    assert e.span == [1.0f32, 2.0, 2.0, 3.0]
+    // One point becomes a dot 7 columns wide, cut off at the edge.
+    let one = cv_series([5], [2.5])
+    envelope(one, one.vals, cv_vp(0.0, 20.0), 20u32, mut e)
+    for c in 0..20u64 { assert (e.span[c * 2] <= e.span[c * 2 + 1]) == (c >= 2 && c <= 8) }
+    assert e.lo == 2.5 && e.hi == 2.5
+    envelope(one, one.vals, cv_vp(5.0, 25.0), 20u32, mut e)
+    for c in 0..20u64 { assert (e.span[c * 2] <= e.span[c * 2 + 1]) == (c <= 3) }
+    // No points, no width, no columns, all NaN.
+    envelope(Series {}, [], cv_vp(0.0, 1.0), 3u32, mut e)
+    assert e.span.len() == 6 && e.lo > e.hi && e.span[0] > e.span[1] && std.f32.is_finite(e.span[0])
+    envelope(one, one.vals, cv_vp(5.0, 5.0), 3u32, mut e)
+    assert e.lo > e.hi
+    envelope(one, one.vals, cv_vp(0.0, 9.0), 0u32, mut e)
+    assert e.span.is_empty() && e.lo > e.hi
+    let nan = cv_series([0, 1, 2], [cv_nan(), cv_nan(), cv_nan()])
+    envelope(nan, nan.vals, cv_vp(0.0, 3.0), 3u32, mut e)
+    assert e.lo > e.hi && e.bad_x == [0u32, 1u32, 2u32]
+}
+test "cv_envelope log axis breaks at zero and below" {
+    let e = Env {}
+    let s = cv_series([0, 1, 2, 3, 4, 5], [10.0, 0.0, -3.0, 100.0, 1000.0, std.f32.INFINITY])
+    let vp = Viewport { yscale: .Log10, ..cv_vp(0.0, 6.0) }
+    envelope(s, s.vals, vp, 6u32, mut e)
+    assert e.span[0] == 1.0 && e.span[1] == 1.0
+    assert e.span[2] > e.span[3] && e.span[4] > e.span[5]
+    assert e.span[6] == 2.0 && e.span[7] == 3.0 && e.span[8] == 3.0 && e.span[9] == 3.0
+    assert e.bad_x == [5u32] && e.lo == 1.0 && e.hi == 3.0
+}
+test "cv_envelope survives extreme steps, values and windows" {
+    let e = Env {}
+    let max = std.f32.MAX
+    let s = cv_series([std.i64.MIN, 0, std.i64.MAX], [-max, max, -max])
+    for vp in [cv_vp(-1.0e19, 1.0e19), cv_vp(-1.0, 1.0), cv_vp(0.0, 1.0e-300), cv_vp(-1.0e308, 1.0e308), cv_vp(std.f64.NAN, 1.0), cv_vp(3.0, 1.0)] {
+        envelope(s, s.vals, vp, 64u32, mut e)
+        assert e.span.len() == 128
+    }
+    envelope(s, s.vals, cv_vp(-1.0e19, 1.0e19), 64u32, mut e)
+    assert e.lo == -max && e.hi == max
+    let huge = cv_series([4611686018427387904, 4611686018427387905, 4611686018427387906], [1.0, 2.0, 3.0])
+    envelope(huge, huge.vals, cv_vp(4.0e18, 5.0e18), 64u32, mut e)
+    assert e.lo == 1.0 && e.hi == 3.0
+    let walls = Series {}
+    walls.push(0, std.f64.NAN, 1.0)
+    walls.push(1, std.f64.INFINITY, 2.0)
+    walls.push(2, 7.0, 3.0)
+    envelope(walls, walls.vals, Viewport { xaxis: .Wall, ..cv_vp(0.0, 10.0) }, 10u32, mut e)
+    assert e.lo == 3.0 && e.hi == 3.0
+    envelope(walls, walls.vals, Viewport { xaxis: .Relative, ..cv_vp(0.0, 10.0) }, 10u32, mut e)
+    assert e.lo > e.hi
+}
+
+test "cv_px round trip" {
+    let r: u64 = 17
+    for case in 0..500u64 {
+        let log = case % 2 == 1
+        let y0 = if log { 0.001 + cv_unit(mut r) } else { cv_unit(mut r) * 100.0 - 50.0 }
+        let x0 = cv_unit(mut r) * 1000.0 - 500.0
+        let vp = Viewport { x0, x1: x0 + 0.5 + cv_unit(mut r) * 900.0, y0, y1: y0 + 0.01 + cv_unit(mut r) * 500.0, yscale: if log { .Log10 } else { .Linear } }
+        let x = vp.x0 + (vp.x1 - vp.x0) * cv_unit(mut r)
+        let y = vp.y0 + (vp.y1 - vp.y0) * cv_unit(mut r)
+        let .Some(p) = to_px(vp, 800u32, 600u32, x, y) else { assert false; return }
+        assert p.x >= 0.0 && p.x <= 800.0 && p.y >= 0.0 && p.y <= 600.0
+        let back = from_px(vp, 800u32, 600u32, p)
+        assert std.f64.abs(back.0 - x) <= (vp.x1 - vp.x0) * 1.0e-6 && std.f64.abs(back.1 - y) <= (vp.y1 - vp.y0) * 1.0e-5
+    }
+}
+test "cv_px corners and refusals" {
+    let vp = Viewport { x0: 10.0, x1: 20.0, y0: 1.0, y1: 100.0 }
+    assert to_px(vp, 200u32, 100u32, 10.0, 100.0) == Option.Some(Px { x: 0.0, y: 0.0 })
+    assert to_px(vp, 200u32, 100u32, 20.0, 1.0) == Option.Some(Px { x: 200.0, y: 100.0 })
+    let log = Viewport { yscale: .Log10, ..vp }
+    assert to_px(log, 200u32, 100u32, 15.0, 10.0) == Option.Some(Px { x: 100.0, y: 50.0 })
+    assert to_px(log, 200u32, 100u32, 15.0, 0.0) is .None && to_px(log, 200u32, 100u32, 15.0, -4.0) is .None
+    assert to_px(Viewport { y0: 0.0, ..log }, 200u32, 100u32, 15.0, 10.0) is .None
+    assert to_px(vp, 200u32, 100u32, std.f64.NAN, 1.0) is .None && to_px(vp, 200u32, 100u32, 11.0, std.f64.INFINITY) is .None
+    assert to_px(vp, 0u32, 100u32, 11.0, 2.0) is .None && to_px(Viewport { x1: 10.0, ..vp }, 9u32, 9u32, 10.0, 2.0) is .None
+    let c = from_px(Viewport { x1: 10.0, y1: 1.0, ..vp }, 0u32, 0u32, Px { x: 5.0, y: 5.0 })
+    assert c.0 == 10.0 && c.1 == 1.0
+}
+fn cv_with_line(plot: u32, lo: f32, hi: f32) -> Curve {
+    Curve { plot, run: RunId { ix: 0u32 }, rgb: 0u32, line: Env { lo, hi } }
+}
+test "cv_fit_y pads five percent" {
+    let cs: Vec<Curve> = []
+    cs.push(cv_with_line(0u32, 0.0, 6.0))
+    cs.push(cv_with_line(0u32, 2.0, 10.0))
+    cs.push(cv_with_line(1u32, -90.0, 90.0))
+    cs.push(Curve { plot: 0u32, run: RunId { ix: 1u32 }, rgb: 0u32 })
+    cs.push(cv_with_line(2u32, 4.0, 4.0))
+    cs.push(cv_with_line(3u32, 0.0, 0.0))
+    let a = fit_y(cs, 0u32, .Linear)
+    assert cv_near(a.0, -0.5, 1.0e-12) && cv_near(a.1, 10.5, 1.0e-12)
+    let g = fit_y(cs, 0u32, .Log10)
+    assert cv_near(g.0, std.f64.pow(10.0, -0.5), 1.0e-9) && cv_near(g.1, std.f64.pow(10.0, 10.5), 1.0e-9)
+    for p in [2u32, 3u32, 9u32] {
+        for scale in [YScale.Linear, YScale.Log10] {
+            let f = fit_y(cs, p, scale)
+            assert f.0 < f.1 && (scale is .Linear || f.0 > 0.0)
+        }
+    }
+    let flat = fit_y(cs, 2u32, .Linear)
+    assert flat.0 < 4.0 && flat.1 > 4.0
+}
+
+test "cv_nearest matches a linear scan" {
+    let r: u64 = 31
+    for case in 0..400u64 {
+        let s = Series {}
+        let step: i64 = 0
+        let n = 1 + cv_rng(mut r) % 60
+        for i in 0..n {
+            step = if case % 2 == 0 { step + (cv_rng(mut r) % 4).to_i64() } else { (cv_rng(mut r) % 80).to_i64() }
+            s.push(step, 1000.0 + step.to_f64() * 0.5, i.to_f32())
+        }
+        for axis in [XAxis.Step, XAxis.Relative, XAxis.Wall] {
+            let i = cv_rng(mut r) % n
+            let x = s.x_at(i, axis) + (if case % 3 == 0 { 0.0 } else { (cv_unit(mut r) - 0.5) * 6.0 })
+            let best: u64 = 0
+            for j in 1..n { if std.f64.abs(s.x_at(j, axis) - x) < std.f64.abs(s.x_at(best, axis) - x) { best = j } }
+            assert nearest(s, axis, x) == Option.Some(best)
+        }
+    }
+    assert nearest(Series {}, .Step, 1.0) is .None
+    let one = cv_series([4], [1.0])
+    assert nearest(one, .Step, std.f64.NAN) is .None && nearest(one, .Step, -1.0e9) == Option.Some(0u64)
+}
+
+test "cv_ticks known answers" {
+    let out: Vec<f64> = [5.0]
+    ticks(0.0, 1.0, 6, .Linear, mut out)
+    assert out == [0.0, 0.2, 0.4, 0.6, 0.8, 1.0]
+    ticks(-10.0, 10.0, 5, .Linear, mut out)
+    assert out == [-10.0, -5.0, 0.0, 5.0, 10.0]
+    ticks(0.1, 0.3, 3, .Linear, mut out)
+    assert out == [0.1, 0.2, 0.3]
+    ticks(1.0, 100.0, 3, .Log10, mut out)
+    assert out == [1.0, 10.0, 100.0]
+    ticks(0.001, 1000.0, 4, .Log10, mut out)
+    assert out == [0.01, 1.0, 100.0]
+    ticks(1.0, 10.0, 8, .Log10, mut out)
+    assert out == [1.0, 2.0, 5.0, 10.0]
+    ticks(2.1, 2.4, 4, .Log10, mut out)
+    assert out == [2.1, 2.2, 2.3, 2.4]
+    for bad in [(1.0f64, 0.0f64), (std.f64.NAN, 1.0), (0.0, std.f64.INFINITY)] { ticks(bad.0, bad.1, 5, .Linear, mut out); assert out.is_empty() }
+    ticks(0.0, 10.0, 5, .Log10, mut out)
+    assert out.is_empty()
+    ticks(0.0, 10.0, 0, .Linear, mut out)
+    assert out.is_empty()
+    ticks(3.0, 3.0, 5, .Linear, mut out)
+    assert out == [3.0]
+}
+test "cv_ticks stay ordered, inside, and few" {
+    let r: u64 = 71
+    let out: Vec<f64> = []
+    for case in 0..2000u64 {
+        let size = std.f64.pow(10.0, cv_unit(mut r) * 24.0 - 12.0)
+        let scale = if case % 2 == 0 { YScale.Linear } else { YScale.Log10 }
+        let lo = if scale is .Log10 { size } else { (cv_unit(mut r) - 0.5) * size * 4.0 }
+        let hi = if scale is .Log10 { lo * std.f64.pow(10.0, cv_unit(mut r) * 9.0 + 0.001) } else { lo + size }
+        let max = 2 + cv_rng(mut r) % 12
+        ticks(lo, hi, max, scale, mut out)
+        assert out.len() <= max && (max < 5 || out.len() >= 2)
+        for i in 0..out.len() { assert out[i] >= lo && out[i] <= hi && (i == 0 || out[i] > out[i - 1]) }
+    }
+}

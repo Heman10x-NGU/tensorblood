@@ -1,0 +1,121 @@
+namespace tb_core
+
+/// One run's data: each tag gets points at the given steps, one second apart.
+fn st_data(tags: [str], steps: [i64]) -> RunData {
+    let d = RunData.new()
+    for name in tags {
+        let t = d.tag(std.bytes.of_str(name))
+        for i in 0..steps.len() { d.push(t, steps[i], 1000.0 + i.to_f64() * 3600.0, i.to_f32()) }
+    }
+    d
+}
+fn st_tag(s: RunStore, name: str) -> TagId {
+    for i in 0..s.tags.len() { if s.tags[i] == std.bytes.of_str(name) { return TagId { ix: i.to_u32() } } }
+    TagId { ix: std.u32.MAX }
+}
+
+test "st_reserve fill and tag lookup" {
+    let s = RunStore.new()
+    let a = s.reserve_run("a")
+    let b = s.reserve_run("b")
+    assert a.ix == 0u32 && b.ix == 1u32 && s.runs[1].name == "b" && !s.shown(a)
+    // Loading finishes out of order; the ids stay put, and local tag order differs between runs.
+    s.fill(b, st_data(["loss", "acc"], [0, 1]))
+    s.fill(a, st_data(["lr", "acc", "loss"], [0, 1]))
+    assert s.shown(a) && s.shown(b) && s.tags.len() == 3
+    assert s.series_ix(b, st_tag(s, "loss")) == Option.Some(0u64) && s.series_ix(b, st_tag(s, "acc")) == Option.Some(1u64)
+    assert s.series_ix(a, st_tag(s, "loss")) == Option.Some(2u64) && s.series_ix(a, st_tag(s, "acc")) == Option.Some(1u64)
+    assert s.series_ix(b, st_tag(s, "lr")) is .None
+    assert s.series_ix(a, TagId { ix: 99u32 }) is .None && s.series_ix(RunId { ix: 99u32 }, TagId { ix: 0u32 }) is .None
+    assert !s.shown(RunId { ix: 99u32 })
+}
+test "st_sync_tags picks up tags from tailing" {
+    let s = RunStore.new()
+    let a = s.reserve_run("a")
+    let b = s.reserve_run("b")
+    s.fill(a, st_data(["loss"], [0]))
+    s.fill(b, st_data(["loss"], [0]))
+    let before = s.rev
+    let t = s.runs[1].data.tag(std.bytes.of_str("eval"))
+    s.runs[1].data.push(t, 5, 2000.0, 1.0)
+    s.sync_tags(b)
+    assert s.rev > before && s.tags.len() == 2
+    assert s.series_ix(b, st_tag(s, "eval")) == Option.Some(1u64) && s.series_ix(b, st_tag(s, "loss")) == Option.Some(0u64)
+    assert s.series_ix(a, st_tag(s, "eval")) is .None
+}
+test "st_fill again replaces tags and never repeats a rev" {
+    let s = RunStore.new()
+    let a = s.reserve_run("a")
+    s.fill(a, st_data(["loss", "acc"], [0, 1, 2]))
+    let old = s.runs[0].data.series[0].rev
+    s.fill(a, st_data(["acc"], [0, 1, 2]))
+    assert s.series_ix(a, st_tag(s, "loss")) is .None && s.series_ix(a, st_tag(s, "acc")) == Option.Some(0u64)
+    assert s.runs[0].data.series[0].rev > old && s.tags.len() == 2
+}
+test "st_filter matches names and keeps the old filter on a bad pattern" {
+    let s = RunStore.new()
+    for name in ["exp/lr1", "exp/lr2", "base"] { let id = s.reserve_run(name); s.fill(id, RunData.new()) }
+    assert s.filter("^exp/.*2$")
+    assert !s.runs[0].matched && s.runs[1].matched && !s.runs[2].matched
+    let rev = s.rev
+    for bad in ["(", "[a", "*"] { assert !s.filter(bad) }
+    assert !s.runs[0].matched && s.runs[1].matched && !s.runs[2].matched && s.rev == rev
+    assert s.shown(RunId { ix: 1u32 }) && !s.shown(RunId { ix: 0u32 })
+    // Unanchored, case-sensitive; the empty pattern shows everything.
+    assert s.filter("r1|bas") && s.runs[0].matched && !s.runs[1].matched && s.runs[2].matched
+    assert s.filter("EXP") && !s.runs[0].matched
+    assert s.filter("") && s.runs[0].matched && s.runs[1].matched && s.runs[2].matched
+    s.runs[1].visible = false
+    assert !s.shown(RunId { ix: 1u32 })
+}
+test "st_hparam_diff counts a missing key as different" {
+    let s = RunStore.new()
+    for k in 0..3u64 {
+        let id = s.reserve_run("r${k}")
+        let d = RunData.new()
+        d.hparam("model", .Text("gpt"))
+        d.hparam("lr", .Num(0.1 * (k + 1).to_f64()))
+        d.hparam("best", .Num(std.f64.NAN))
+        d.hparam("amp", if k == 2 { HVal.Text("true") } else { HVal.Flag(true) })
+        if k == 1 { d.hparam("warmup", .Null) }
+        s.fill(id, move d)
+    }
+    assert s.hparam_diff() == ["lr", "amp", "warmup"]
+    // Hidden runs do not count: only the first two remain, then one, then none.
+    s.runs[2].visible = false
+    assert s.hparam_diff() == ["lr", "warmup"]
+    s.runs[1].visible = false
+    assert s.hparam_diff().is_empty()
+    s.runs[0].visible = false
+    assert s.hparam_diff().is_empty()
+    // A shown run without any hparams is missing every key.
+    s.runs[0].visible = true
+    let id = s.reserve_run("bare")
+    s.fill(id, RunData.new())
+    assert s.hparam_diff().len() == 4
+}
+test "st_x_extent covers shown runs only" {
+    let s = RunStore.new()
+    let a = s.reserve_run("a")
+    let b = s.reserve_run("b")
+    let c = s.reserve_run("c")
+    s.fill(a, st_data(["loss"], [10, 20, 30]))
+    s.fill(b, st_data(["loss"], [50, 5, 40]))
+    s.fill(c, st_data(["acc"], [900]))
+    let loss = st_tag(s, "loss")
+    assert s.x_extent(loss, .Step) == Option.Some((5.0, 50.0))
+    assert s.x_extent(loss, .Relative) == Option.Some((0.0, 2.0)) && s.x_extent(loss, .Wall) == Option.Some((1000.0, 8200.0))
+    s.runs[1].visible = false
+    assert s.x_extent(loss, .Step) == Option.Some((10.0, 30.0))
+    s.runs[0].visible = false
+    assert s.x_extent(loss, .Step) is .None && s.x_extent(TagId { ix: 77u32 }, .Step) is .None
+    // Empty series and non-finite walls give nothing instead of a broken range.
+    let d = RunData.new()
+    let _ = d.tag(std.bytes.of_str("empty"))
+    let t = d.tag(std.bytes.of_str("odd"))
+    d.push(t, 1, std.f64.NAN, 1.0)
+    s.fill(c, move d)
+    assert s.x_extent(st_tag(s, "empty"), .Step) is .None && s.x_extent(st_tag(s, "odd"), .Wall) is .None
+    s.runs[2].data.push(t, 2, 7.0, 1.0)
+    assert s.x_extent(st_tag(s, "odd"), .Wall) == Option.Some((7.0, 7.0))
+}
