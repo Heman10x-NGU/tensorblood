@@ -1,0 +1,512 @@
+namespace tensorblood
+
+/// Written by TensorBoard: scalar `loss` twice and histogram `h` twice.
+const WT_TB_FILE: str = "1800000000000000a37f4b22090000000000408f401a0d627261696e2e4576656e743a3273ae6b562e00000000000000c5cb57fa090000000000488f4010012a210a1f0a046c6f7373420a080112002a040000003f4a0b0a090a077363616c6172730f82c4082100000000000000017becf6090000000000508f4010022a140a120a046c6f7373420a080112002a040000803e4936db75620000000000000079fd606f090000000000508f4010022a550a530a0168423e0802120812020802120208032230000000000000f03f0000000000000040000000000000f03f0000000000000040000000000000084000000000000000404a0e0a0c0a0a686973746f6772616d73c5a34ed8520000000000000025eb07b7090000000000588f4010032a450a430a0168423e0802120812020802120208032230000000000000f03f0000000000000040000000000000f03f000000000000004000000000000008400000000000000040f1b7ab9f"
+const WT_BIG: u64 = 1073741824
+
+fn wt_hex(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let hi: u8 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let v: u8 = if c <= '9' { c - '0' } else { c - 'a' + 10 }
+        if i % 2 == 0 { hi = v } else { out.push(hi * 16 + v) }
+    }
+    out
+}
+fn wt_put(mut out: Vec<u8>, b: [u8]) { for x in b { out.push(x) } }
+fn wt_le(mut out: Vec<u8>, x: u64, n: u64) { for i in 0..n { out.push(((x >> (8 * i)) & 255).to_u8()) } }
+fn wt_varint(mut out: Vec<u8>, x: u64) {
+    let v = x
+    while v >= 128 { out.push(((v & 127) | 128).to_u8()); v = v >> 7 }
+    out.push(v.to_u8())
+}
+fn wt_field(mut out: Vec<u8>, n: u64, b: [u8]) { wt_varint(mut out, n * 8 + 2); wt_varint(mut out, b.len()); wt_put(mut out, b) }
+/// One framed event with a single `simple_value`.
+fn wt_event(tag: str, step: i64, val: f32) -> Vec<u8> {
+    let v: Vec<u8> = []
+    wt_field(mut v, 1, std.bytes.of_str(tag))
+    v.push(21u8)
+    wt_le(mut v, std.f32.to_bits(val).to_u64(), 4)
+    let sum: Vec<u8> = []
+    wt_field(mut sum, 1, v)
+    let ev: Vec<u8> = []
+    ev.push(9u8)
+    wt_le(mut ev, std.f64.to_bits(1000.0 + step.to_f64()), 8)
+    ev.push(16u8)
+    wt_varint(mut ev, step.to_u64())
+    wt_field(mut ev, 5, sum)
+    let out: Vec<u8> = []
+    wt_le(mut out, ev.len(), 8)
+    let c = tb_core.tf_mask(std.hash.crc32c(out))
+    wt_le(mut out, c.to_u64(), 4)
+    wt_put(mut out, ev)
+    wt_le(mut out, tb_core.tf_mask(std.hash.crc32c(ev)).to_u64(), 4)
+    out
+}
+/// The TensorBoard file, then `n` more events on three tags.
+fn wt_events(n: u64, seed: u64) -> Vec<u8> {
+    let r = std.rand.seeded(seed)
+    let out = wt_hex(WT_TB_FILE)
+    for i in 0..n { wt_put(mut out, wt_event("t/${i % 3}", i.to_i64(), r.range_f32(-5.0, 5.0))) }
+    out
+}
+/// Rows with and without a step key, a bad line, and Windows line breaks.
+fn wt_jsonl(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..n {
+        if i % 7 == 3 { wt_put(mut out, std.bytes.of_str("{\"loss\": ${i}.25}\r\n")) }
+        else if i % 11 == 5 { wt_put(mut out, std.bytes.of_str("{\"loss\": oops\n")) }
+        else { wt_put(mut out, std.bytes.of_str("{\"step\": ${i * 10}, \"loss\": 0.${i}, \"eval\": {\"acc\": NaN}, \"time\": ${1000 + i}}\n")) }
+    }
+    out
+}
+fn wt_csv(n: u64) -> Vec<u8> {
+    let out = std.bytes.of_str("step,loss,\"a,b\"\n")
+    for i in 0..n { wt_put(mut out, std.bytes.of_str(if i % 2 == 0 { "${i},0.${i},\n" } else { "${i},,\"${i}\"\n" })) }
+    out
+}
+
+/// The whole input parsed at once, without the watcher.
+fn wt_full(kind: tb_core.FileKind, b: [u8]) -> tb_core.RunData {
+    let d = tb_core.RunData.new()
+    let st = tb_core.LineState {}
+    let f = match kind {
+        .TfEvents => tb_core.tfevents_feed(mut d, b, .Verify)
+        .Jsonl => tb_core.jsonl_feed(mut d, mut st, b, true)
+        _ => tb_core.csv_feed(mut d, mut st, b, true)
+    }
+    d.stats.bytes = f.consumed
+    d
+}
+fn wt_same(a: tb_core.RunData, b: tb_core.RunData) -> bool {
+    if a.tags != b.tags || a.stats != b.stats || a.tf_plugin != b.tf_plugin { return false }
+    for t in 0..a.series.len() {
+        if a.series[t].len() != b.series[t].len() { return false }
+        for i in 0..a.series[t].len() {
+            if a.series[t].step(i) != b.series[t].step(i) { return false }
+            if std.f64.to_bits(a.series[t].wall(i)) != std.f64.to_bits(b.series[t].wall(i)) { return false }
+            if std.f32.to_bits(a.series[t].vals[i]) != std.f32.to_bits(b.series[t].vals[i]) { return false }
+        }
+    }
+    true
+}
+
+fn wt_append_bytes(path: str, b: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, b)?
+}
+/// Empties the file in place, so the inode stays, then writes `b`.
+fn wt_rewrite(path: str, b: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, b)?
+}
+fn wt_mtime(path: str, ns: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.set_times(path, .Omit, .At { value: std.time.Timestamp { ns } })?
+}
+fn wt_cursor(path: str, kind: tb_core.FileKind) -> Vec<FileCursor> { [FileCursor { path: path.clone(), kind }] }
+fn wt_text(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+/// Tails `b` while it is written in random pieces, and compares the result with a full load.
+fn wt_pieces(kind: tb_core.FileKind, b: [u8], path: str, seed: u64, max_piece: u64, budget: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let r = std.rand.seeded(seed)
+    let files = wt_cursor(path, kind)
+    let d = tb_core.RunData.new()
+    let at: u64 = 0
+    let told: u64 = 0
+    wt_rewrite(path, b[0..0])?
+    while at < b.len() {
+        let n = std.num.min(b.len() - at, 1 + r.below(max_piece))
+        wt_append_bytes(path, b[at..at + n])?
+        at += n
+        let more = true
+        while more {
+            let t = tail_run(mut files, mut d, .Verify, budget)
+            if t.reset || files[0].off > at { return false }
+            told += t.bytes
+            more = t.more
+        }
+    }
+    files[0].off == b.len() && told == b.len() && wt_same(d, wt_full(kind, b))
+}
+
+test "wt_random_pieces_equal_a_full_load" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("wt")?
+        defer { dir.close_quiet() }
+        for seed in 0..6u64 {
+            let ev = wt_events(300, seed)
+            assert wt_pieces(.TfEvents, ev, dir.join("events.out.tfevents.1")?, seed, 1 + seed * 90, WT_BIG)?
+            assert wt_pieces(.TfEvents, ev, dir.join("events.out.tfevents.1")?, seed, 4000, 100 + seed)?
+            let js = wt_jsonl(80)
+            assert wt_pieces(.Jsonl, js, dir.join("log.jsonl")?, seed, 1 + seed * 30, WT_BIG)?
+            assert wt_pieces(.Jsonl, js, dir.join("log.jsonl")?, seed, 900, 70 + seed)?
+            let cs = wt_csv(80)
+            assert wt_pieces(.Csv, cs, dir.join("metrics.csv")?, seed, 1 + seed * 20, WT_BIG)?
+            assert wt_pieces(.Csv, cs, dir.join("metrics.csv")?, seed, 300, 20 + seed)?
+        }
+        // The comparison itself can fail.
+        let a = wt_events(10, 1)
+        assert !wt_same(wt_full(.TfEvents, a), wt_full(.TfEvents, wt_events(10, 2)))
+        assert wt_full(.TfEvents, a).stats.scalars == 12
+    }
+}
+
+test "wt_budget_is_kept_across_files_and_calls" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("wt")?
+        defer { dir.close_quiet() }
+        let a = wt_events(200, 3)
+        let b = wt_jsonl(100)
+        let p = dir.join("a.tfevents")?
+        let q = dir.join("b.jsonl")?
+        wt_rewrite(p, a)?
+        wt_rewrite(q, b)?
+        let files: Vec<FileCursor> = [FileCursor { path: p, kind: .TfEvents }, FileCursor { path: q, kind: .Jsonl }]
+        let d = tb_core.RunData.new()
+        let none = tail_run(mut files, mut d, .Verify, 0)
+        assert none.bytes == 0 && none.more && !none.reset
+        let total: u64 = 0
+        let calls: u64 = 0
+        let more = true
+        while more {
+            let t = tail_run(mut files, mut d, .Verify, 1000)
+            assert t.bytes > 0 && t.bytes <= 1000 && !t.reset
+            // The second file waits for the first.
+            assert files[0].off == a.len() || files[1].off == 0
+            total += t.bytes
+            calls += 1
+            more = t.more
+        }
+        assert total == a.len() + b.len() && calls >= total / 1000
+        assert d.stats.bytes == total && d.stats.corrupt_files == 0
+        let one = tb_core.RunData.new()
+        let fresh: Vec<FileCursor> = [FileCursor { path: files[0].path.clone(), kind: .TfEvents }, FileCursor { path: files[1].path.clone(), kind: .Jsonl }]
+        let all = tail_run(mut fresh, mut one, .Verify, WT_BIG)
+        assert !all.more && all.bytes == total && wt_same(d, one)
+        let idle = tail_run(mut files, mut d, .Verify, 1000)
+        assert idle.bytes == 0 && !idle.more && !idle.reset
+    }
+}
+
+test "wt_record_larger_than_the_budget_still_loads" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("wt")?
+        defer { dir.close_quiet() }
+        // A line longer than one read chunk, between two short ones.
+        let b = wt_text("{\"step\": 1, \"x\": 1}\n{\"step\": 2, \"note\": \"")
+        for i in 0..1500000u64 { b.push('z') }
+        wt_put(mut b, std.bytes.of_str("\", \"x\": 2}\n{\"step\": 3, \"x\": 3}\n"))
+        let p = dir.join("a.jsonl")?
+        wt_rewrite(p, b)?
+        for budget in [64u64, 5000, WT_BIG] {
+            let files = wt_cursor(p, .Jsonl)
+            let d = tb_core.RunData.new()
+            let calls: u64 = 0
+            while tail_run(mut files, mut d, .Verify, budget).more { calls += 1; assert calls < 10 }
+            assert wt_same(d, wt_full(.Jsonl, b))
+        }
+    }
+}
+
+test "wt_unfinished_tail_does_not_block_the_next_file" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("wt")?
+        defer { dir.close_quiet() }
+        // A crashed writer left half a record; the restarted run writes a new file.
+        let whole = wt_events(5, 1)
+        let cut = whole.len() - 7
+        let next = wt_event("t/0", 99, 1.5)
+        let p = dir.join("a.tfevents")?
+        let q = dir.join("b.tfevents")?
+        wt_rewrite(p, whole[0..cut])?
+        wt_rewrite(q, next)?
+        let files: Vec<FileCursor> = [FileCursor { path: p, kind: .TfEvents }, FileCursor { path: q, kind: .TfEvents }]
+        let d = tb_core.RunData.new()
+        let calls: u64 = 0
+        while tail_run(mut files, mut d, .Verify, 20).more { calls += 1; assert calls < 100 }
+        assert files[0].off < cut && !files[0].corrupt
+        assert files[1].off == next.len()
+        assert d.stats.scalars == 2 + 4 + 1
+        assert tail_run(mut files, mut d, .Verify, 20).bytes == 0
+        wt_append_bytes(files[0].path, whole[cut..whole.len()])?
+        assert !tail_run(mut files, mut d, .Verify, WT_BIG).reset
+        assert files[0].off == whole.len() && d.stats.scalars == 2 + 5 + 1
+    }
+}
+
+test "wt_truncated_file_resets" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("wt")?
+        defer { dir.close_quiet() }
+        let b = wt_events(20, 1)
+        let p = dir.join("a.tfevents")?
+        wt_rewrite(p, b)?
+        let files = wt_cursor(p, .TfEvents)
+        let d = tb_core.RunData.new()
+        assert !tail_run(mut files, mut d, .Verify, WT_BIG).reset
+        let points = d.stats.scalars
+        wt_rewrite(p, wt_event("t/0", 1, 2.0))?
+        // It keeps asking until the caller reloads, and leaves the data alone.
+        for i in 0..2u64 {
+            let t = tail_run(mut files, mut d, .Verify, WT_BIG)
+            assert t.reset && t.bytes == 0
+        }
+        assert d.stats.scalars == points
+        files = wt_cursor(p, .TfEvents)
+        d = tb_core.RunData.new()
+        assert !tail_run(mut files, mut d, .Verify, WT_BIG).reset
+        assert wt_same(d, wt_full(.TfEvents, wt_event("t/0", 1, 2.0)))
+    }
+}
+
+test "wt_replaced_file_resets_before_other_files_are_read" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("wt")?
+        defer { dir.close_quiet() }
+        let p = dir.join("a.jsonl")?
+        let q = dir.join("b.jsonl")?
+        wt_rewrite(p, wt_text("{\"step\": 1, \"x\": 1}\n"))?
+        wt_rewrite(q, wt_text("{\"step\": 1, \"y\": 1}\n"))?
+        let files: Vec<FileCursor> = [FileCursor { path: p, kind: .Jsonl }, FileCursor { path: q, kind: .Jsonl }]
+        let d = tb_core.RunData.new()
+        assert !tail_run(mut files, mut d, .Verify, WT_BIG).reset
+        // The new file is longer, so only its identity gives it away.
+        let other = dir.join("tmp")?
+        wt_rewrite(other, wt_text("{\"step\": 1, \"x\": 1}\n{\"step\": 2, \"x\": 2}\n"))?
+        std.sys.Fs.rename(other, files[1].path)?
+        wt_append_bytes(files[0].path, wt_text("{\"step\": 2, \"x\": 2}\n"))?
+        let t = tail_run(mut files, mut d, .Verify, WT_BIG)
+        assert t.reset && t.bytes == 0 && d.stats.scalars == 2
+    }
+}
+
+test "wt_corrupt_file_waits_for_a_change" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("wt")?
+        defer { dir.close_quiet() }
+        let good = wt_event("t/0", 1, 1.0)
+        let b = good.clone()
+        wt_put(mut b, wt_event("t/0", 2, 2.0))
+        let healthy = b.clone()
+        let hit = b.len() - 6
+        b[hit] = b[hit] ^ 1u8
+        let p = dir.join("a.tfevents")?
+        wt_rewrite(p, b)?
+        wt_mtime(p, 1000000000000000000)?
+        let files = wt_cursor(p, .TfEvents)
+        let d = tb_core.RunData.new()
+        let t = tail_run(mut files, mut d, .Verify, WT_BIG)
+        assert t.bytes == good.len() && !t.more && !t.reset
+        assert files[0].corrupt && files[0].off == good.len()
+        assert d.stats.corrupt_files == 1 && d.stats.bytes == b.len()
+        // Repaired on disk, but size and mtime say nothing changed: the file must not be read.
+        wt_rewrite(p, healthy)?
+        wt_mtime(p, 1000000000000000000)?
+        // The rewrite kept the length, so this is no truncation.
+        assert tail_run(mut files, mut d, .Verify, WT_BIG).bytes == 0
+        assert files[0].corrupt && d.stats.scalars == 1
+        // A new mtime alone brings it back, from the same offset.
+        wt_mtime(p, 1000000005000000000)?
+        assert tail_run(mut files, mut d, .Verify, WT_BIG).bytes == healthy.len() - good.len()
+        assert !files[0].corrupt && wt_same(d, wt_full(.TfEvents, healthy))
+        // A new size does too. Still broken means still counted once.
+        wt_append_bytes(p, b[0..40])?
+        wt_append_bytes(p, wt_text("not an event file at all"))?
+        for i in 0..3u64 {
+            let _ = tail_run(mut files, mut d, .Verify, WT_BIG)
+            wt_append_bytes(p, wt_text("junk"))?
+        }
+        assert files[0].corrupt && d.stats.corrupt_files == 1
+    }
+}
+
+test "wt_missing_file_is_counted_once_and_comes_back" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("wt")?
+        defer { dir.close_quiet() }
+        let p = dir.join("a.jsonl")?
+        let q = dir.join("b.jsonl")?
+        wt_rewrite(q, wt_text("{\"y\": 1}\n"))?
+        let files: Vec<FileCursor> = [FileCursor { path: p.clone(), kind: .Jsonl }, FileCursor { path: q, kind: .Jsonl }, FileCursor { path: dir.path(), kind: .Csv }]
+        let d = tb_core.RunData.new()
+        for i in 0..3u64 { assert !tail_run(mut files, mut d, .Verify, WT_BIG).reset }
+        // The missing file and the directory are errors; the good file still loads.
+        assert d.stats.corrupt_files == 2 && d.stats.scalars == 1
+        wt_rewrite(p, wt_text("{\"x\": 1}\n"))?
+        assert tail_run(mut files, mut d, .Verify, WT_BIG).bytes == 9
+        assert d.stats.corrupt_files == 1 && d.stats.scalars == 2 && !files[0].corrupt
+    }
+}
+
+test "wt_whole_files_load_once_then_reset_on_change" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("wt")?
+        defer { dir.close_quiet() }
+        let docs: Vec<(tb_core.FileKind, str)> = [
+            (.TrainerState, "{\"log_history\": [{\"step\": 5, \"loss\": 0.5}]}"),
+            (.ConfigYaml, "lr: 0.1\n"),
+            (.HparamsJson, "{\"lr\": 0.1}"),
+        ]
+        for i in 0..docs.len() {
+            let text = wt_text(docs[i].1)
+            let p = dir.join("doc${i}")?
+            wt_rewrite(p, text)?
+            wt_mtime(p, 1000000000000000000)?
+            let files = wt_cursor(p, docs[i].0)
+            let d = tb_core.RunData.new()
+            let wait = tail_run(mut files, mut d, .Verify, 0)
+            assert wait.more && !wait.reset && wait.bytes == 0
+            assert tail_run(mut files, mut d, .Verify, WT_BIG).bytes == text.len()
+            assert d.stats.scalars + d.hparams.len() == 1 && d.stats.corrupt_files == 0
+            let idle = tail_run(mut files, mut d, .Verify, WT_BIG)
+            assert !idle.reset && !idle.more && idle.bytes == 0
+            // Same size, new mtime.
+            wt_mtime(p, 1000000007000000000)?
+            assert tail_run(mut files, mut d, .Verify, WT_BIG).reset
+            // Half written: counted, and reloaded after the next change.
+            wt_rewrite(p, wt_text("{\"log_history\": ["))?
+            files = wt_cursor(p, docs[i].0)
+            d = tb_core.RunData.new()
+            assert !tail_run(mut files, mut d, .Verify, WT_BIG).reset
+            assert files[0].corrupt && d.stats.corrupt_files == 1
+            assert !tail_run(mut files, mut d, .Verify, WT_BIG).reset
+            wt_rewrite(p, text)?
+            assert tail_run(mut files, mut d, .Verify, WT_BIG).reset
+        }
+    }
+}
+
+test "wt_csv_rewritten_with_a_new_column_resets" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("wt")?
+        defer { dir.close_quiet() }
+        let p = dir.join("metrics.csv")?
+        wt_rewrite(p, wt_text("step,loss\n1,0.5\n"))?
+        let files = wt_cursor(p, .Csv)
+        let d = tb_core.RunData.new()
+        assert !tail_run(mut files, mut d, .Verify, WT_BIG).reset
+        // Rewriting the same content with more rows is an append.
+        wt_rewrite(p, wt_text("step,loss\n1,0.5\n2,0.4\n"))?
+        assert !tail_run(mut files, mut d, .Verify, WT_BIG).reset
+        assert d.stats.scalars == 2
+        wt_rewrite(p, wt_text("step,loss,acc\n1,0.5,\n2,0.4,\n3,0.3,0.9\n"))?
+        assert tail_run(mut files, mut d, .Verify, WT_BIG).reset
+    }
+}
+
+test "wt_line_finished_by_the_loader_joins_its_line_break" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("wt")?
+        defer { dir.close_quiet() }
+        let p = dir.join("a.jsonl")?
+        let head = wt_text("{\"x\": 1}")
+        // No step key, so an extra line would shift every later step.
+        for tail in ["\n{\"x\": 2}\n", "\r\n{\"x\": 2}\n"] {
+            let full = head.clone()
+            wt_put(mut full, std.bytes.of_str(tail))
+            for split in 1..4u64 {
+                wt_rewrite(p, head)?
+                let st = std.sys.Fs.stat(p)?
+                let files: Vec<FileCursor> = [FileCursor { path: p.clone(), kind: .Jsonl, off: st.len, len: st.len, ino: st.inode, dev: st.dev, mtime_ns: st.modified.ns }]
+                let d = tb_core.RunData.new()
+                let _ = tb_core.jsonl_feed(mut d, mut files[0].line, head, true)
+                d.stats.bytes = head.len()
+                wt_append_bytes(p, full[head.len()..head.len() + split])?
+                assert !tail_run(mut files, mut d, .Verify, WT_BIG).reset
+                wt_append_bytes(p, full[head.len() + split..full.len()])?
+                assert !tail_run(mut files, mut d, .Verify, WT_BIG).reset
+                assert files[0].off == full.len() && wt_same(d, wt_full(.Jsonl, full))
+            }
+        }
+        // The line went on: its first half was already loaded, so only a reload is right.
+        wt_rewrite(p, wt_text("12"))?
+        let st = std.sys.Fs.stat(p)?
+        let files: Vec<FileCursor> = [FileCursor { path: p.clone(), kind: .Jsonl, off: 2, len: 2, ino: st.inode, dev: st.dev, mtime_ns: st.modified.ns, line: tb_core.LineState { line: 1 } }]
+        let d = tb_core.RunData.new()
+        wt_append_bytes(p, wt_text("34\n"))?
+        assert tail_run(mut files, mut d, .Verify, WT_BIG).reset
+    }
+}
+
+test "wt_symlink_follows_its_target" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("wt")?
+        defer { dir.close_quiet() }
+        let p = dir.join("real")?
+        let l = dir.join("a.jsonl")?
+        wt_rewrite(p, wt_text("{\"x\": 1}\n"))?
+        std.sys.Fs.symlink(p, l)?
+        let files = wt_cursor(l, .Jsonl)
+        let d = tb_core.RunData.new()
+        assert tail_run(mut files, mut d, .Verify, WT_BIG).bytes == 9
+        wt_append_bytes(p, wt_text("{\"x\": 2}\n"))?
+        let t = tail_run(mut files, mut d, .Verify, WT_BIG)
+        assert !t.reset && t.bytes == 9 && d.stats.scalars == 2
+    }
+}
+
+test "wt_reload_keeps_series_revs_growing" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("wt")?
+        defer { dir.close_quiet() }
+        let p = dir.join("a.jsonl")?
+        wt_rewrite(p, wt_text("{\"x\": 1}\n{\"x\": 2}\n{\"x\": 3}\n"))?
+        let s = tb_core.RunStore.new()
+        let run = s.reserve_run("r")
+        let files = wt_cursor(p, .Jsonl)
+        let d = tb_core.RunData.new()
+        let _ = tail_run(mut files, mut d, .Verify, WT_BIG)
+        s.fill(run, move d)
+        let old = s.runs[0].data.series[0].rev
+        wt_rewrite(p, wt_text("{\"x\": 9}\n"))?
+        assert tail_run(mut files, mut s.runs[0].data, .Verify, WT_BIG).reset
+        files = wt_cursor(p, .Jsonl)
+        let again = tb_core.RunData.new()
+        let _ = tail_run(mut files, mut again, .Verify, WT_BIG)
+        s.fill(run, move again)
+        assert s.runs[0].data.series[0].rev > old && s.runs[0].data.series[0].len() == 1
+        // Tailing the stored run in place works too.
+        let rev = s.runs[0].data.series[0].rev
+        wt_append_bytes(p, wt_text("{\"x\": 10}\n"))?
+        assert tail_run(mut files, mut s.runs[0].data, .Verify, WT_BIG).bytes == 10
+        assert s.runs[0].data.series[0].rev > rev
+    }
+}
+
+test "wt_takes_over_from_the_loader" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("wt")?
+        defer { dir.close_quiet() }
+        // The first load ends inside a record, at a record border, and inside the very first record.
+        let ev = wt_events(40, 8)
+        let js = wt_jsonl(40)
+        for cut in [ev.len() - 9, ev.len(), 5u64] {
+            for budget in [33u64, WT_BIG] {
+                let p = dir.join("a.tfevents")?
+                wt_rewrite(p, ev[0..cut])?
+                let l = load_run(tb_core.RunId { ix: 0u32 }, RunDir { name: "r", path: dir.path(), files: ["a.tfevents"] }, .Verify)
+                assert !tail_run(mut l.files, mut l.data, .Verify, budget).reset
+                wt_append_bytes(p, ev[cut..ev.len()])?
+                let more = true
+                while more {
+                    let t = tail_run(mut l.files, mut l.data, .Verify, budget)
+                    assert !t.reset
+                    more = t.more
+                }
+                assert wt_same(l.data, wt_full(.TfEvents, ev))
+            }
+        }
+        // `load_run` finishes a last line without its line break, which arrives later.
+        let q = dir.join("b.jsonl")?
+        let end = std.bytes.find_byte(js, 0, js.len(), '\n')
+        wt_rewrite(q, js[0..end])?
+        let l = load_run(tb_core.RunId { ix: 0u32 }, RunDir { name: "r", path: dir.path(), files: ["b.jsonl"] }, .Verify)
+        assert l.data.stats.records == 1
+        wt_append_bytes(q, js[end..js.len()])?
+        assert !tail_run(mut l.files, mut l.data, .Verify, WT_BIG).reset
+        assert wt_same(l.data, wt_full(.Jsonl, js))
+    }
+}
