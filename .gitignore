@@ -6,3 +6,6 @@ bench/data/
 target/
 tensorblood
 .DS_Store
+
+__pycache__/
+*.pyc
