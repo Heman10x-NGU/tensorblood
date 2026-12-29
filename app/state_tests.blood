@@ -378,6 +378,33 @@ test "ss_view turns pointer input into chart messages" {
     assert a.drag is .None && a.zoom_x == zoom
 }
 
+test "ss_view opens a chart with its button and closes it again" {
+    let a = ss_app(4, 3)
+    let s = ui.Scene.open<Msg>(1024, a.win_w, a.win_h)
+    ss_step(a, mut s)
+    for (row, t) in [(1u64, 3u64), (0u64, 0u64)] {
+        let grid = ui.key("root").child("page").child("body").child("grid")
+        let b = ss_rect(s, grid.index(row).index(t).child("top").child("head").child("expand"))
+        assert b.w > 0.0
+        ss_send(mut a, mut s, .Down { x: b.x + b.w * 0.5, y: b.y + b.h * 0.5 })
+        ss_send(mut a, mut s, .Up { x: b.x + b.w * 0.5, y: b.y + b.h * 0.5 })
+        assert if t == 3 { a.expanded == .Some(tb_core.TagId { ix: 3u32 }) && a.tiles.len() == 1 } else { a.expanded is .None && a.tiles.len() == 4 }
+    }
+}
+
+test "ss_even the narrowest default chart has more than one x label" {
+    for tags in 1..=30u64 {
+        let a = ss_app(tags, 1)
+        for r in a.tiles {
+            let at: Vec<f64> = []
+            for last in [499.0f64, 500.0, 999.0, 99990.0] {
+                tb_core.ticks(0.0, last, tick_budget(r).0, .Linear, mut at)
+                assert at.len() >= 2 && r.w / at.len().to_f32() >= 72.0
+            }
+        }
+    }
+}
+
 test "ss_view controls and shortcuts reach the state" {
     let a = ss_app(30, 3)
     let s = ui.Scene.open<Msg>(1024, a.win_w, a.win_h)

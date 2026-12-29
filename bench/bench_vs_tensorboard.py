@@ -963,7 +963,7 @@ def warm(root):
                 pass
 
 
-def bench_corpus(rows, rep, target, c, repeats, frames, results):
+def bench_corpus(rows, rep, target, c, a):
     """Every number for one corpus. `target` is None when there is no binary, and its cells stay null."""
     root, name = c["path"], f"{c['profile']} {c['noise']}"
     if target:
@@ -971,7 +971,7 @@ def bench_corpus(rows, rep, target, c, repeats, frames, results):
         rep.add(f"parity: {name}", parity_error(target, root, reference(root, check_ui=False, jobs=jobs)[0]))
     warm(root)
     ours, tb = collections.defaultdict(list), collections.defaultdict(list)
-    png = os.path.join(results, "render.png")
+    png = os.path.join(a.results, "render.png")
 
     def run_ours():
         cmd = [*target.cmd, root]
@@ -982,16 +982,20 @@ def bench_corpus(rows, rep, target, c, repeats, frames, results):
         ours["rate"].append(b["scalars"] / (b["load_us"] / 1e6))
         ours["load_ms"].append(b["load_us"] / 1e3)
         ours["load_rss"].append(rss)
+        time.sleep(a.pause)
         t0 = time.perf_counter()
         target.run(root, "--render-png", png)
         ours["cold"].append((time.perf_counter() - t0) * 1e3)
-        _, rss, out = timed([*cmd, "--render-png", png, "--render-frames", str(frames), "--sweep"], target.env)
+        time.sleep(a.pause)
+        _, rss, out = timed([*cmd, "--render-png", png, "--render-frames", str(a.frames), "--sweep"], target.env)
         r = json.loads(out)
-        if r["frames"] != frames:
-            raise RuntimeError(f"rendered {r['frames']} of {frames} frames")
+        if r["frames"] != a.frames:
+            raise RuntimeError(f"rendered {r['frames']} of {a.frames} frames")
         ours["render_rss"].append(rss)
         for q in ("p50", "p95", "p99", "max"):
             ours[q].append(r["frame_us"][q] / 1e3)
+        for q in ("raster", "upload", "present"):
+            ours[q].append(r["stage_us"][q] / 1e3)
 
     def run_tb():
         _, rss, out = timed([sys.executable, os.path.abspath(__file__), "--tb-load", root])
@@ -1001,6 +1005,7 @@ def bench_corpus(rows, rep, target, c, repeats, frames, results):
         tb["rate"].append(b["points"] / b["seconds"])
         tb["load_ms"].append(b["seconds"] * 1e3)
         tb["load_rss"].append(rss)
+        time.sleep(a.pause)
         tb["cold"].append(tensorboard_cold_start(root, c["series"]) * 1e3)
 
     def attempt(who, fn):
@@ -1011,10 +1016,13 @@ def bench_corpus(rows, rep, target, c, repeats, frames, results):
             rep.add(f"benchmark: {who} on {name}", f"{type(e).__name__}: {e}")
             return False
 
-    live = [("TensorBoard", run_tb, tb)] + ([("tensorblood", run_ours, ours)] if target else [])
-    for i in range(repeats):
-        for who, fn, store in live[:: 1 if i % 2 else -1]:  # alternate the order
-            print(f"  {name}: {who}, repeat {i + 1} of {repeats}", file=sys.stderr, flush=True)
+    live = [("TensorBoard", run_tb, tb, a.tb_repeats)] + ([("tensorblood", run_ours, ours, a.repeats)] if target else [])
+    for i in range(max(a.repeats, a.tb_repeats)):
+        for who, fn, store, repeats in live[:: 1 if i % 2 else -1]:  # alternate the order
+            if i >= repeats:
+                continue
+            time.sleep(a.pause)
+            print(f"  {name}: {who}, repeat {i + 1} of {repeats}, load {os.getloadavg()[0]:.1f}", file=sys.stderr, flush=True)
             if not attempt(who, fn):
                 store.clear()  # a partial set of samples is not a measurement
                 live = [x for x in live if x[0] != who]
@@ -1029,6 +1037,9 @@ def bench_corpus(rows, rep, target, c, repeats, frames, results):
         ("sweep frame time p95", "p95", "ms"),
         ("sweep frame time p99", "p99", "ms"),
         ("sweep frame time max", "max", "ms"),
+        ("sweep stage p50: raster", "raster", "ms"),
+        ("sweep stage p50: upload", "upload", "ms"),
+        ("sweep stage p50: present", "present", "ms"),
     ):
         rows.append({**row(metric, name, unit), "tensorblood": stat(ours[key]), "tensorboard": stat(tb[key])})
 
@@ -1102,6 +1113,9 @@ def environment(a, seed, binary):
         "mode": a.mode,
         "seed": seed,
         "repeats": a.repeats if a.mode == "full" else None,
+        "TensorBoard repeats": a.tb_repeats if a.mode == "full" else None,
+        "frames per sweep": a.frames if a.mode == "full" else None,
+        "pause before each timed run, s": a.pause if a.mode == "full" else None,
         "time": time.strftime("%Y-%m-%d %H:%M:%S %z"),
         "cpu": out("sysctl", "-n", "machdep.cpu.brand_string") or platform.processor(),
         "cores": os.cpu_count(),
@@ -1131,11 +1145,15 @@ def main():
     p.add_argument("--results", default=os.path.join(HERE, "data"))
     p.add_argument("--corpora", nargs="+", choices=corpora, default=corpora, help="for --full")
     p.add_argument("--repeats", type=int, default=5, help="for --full")
+    p.add_argument("--tb-repeats", type=int, help="for --full: TensorBoard repeats. Default: --repeats. 0 skips it")
+    p.add_argument("--pause", type=float, default=0, help="for --full: idle seconds before each timed run, to cool down")
     p.add_argument("--frames", type=int, default=300, help="for --full: frames per sweep")
     p.add_argument("--keep", action="store_true", help="keep corpora made from a random seed")
     a = p.parse_args()
-    if a.repeats < 1 or a.frames < 1 or (a.seed is not None and a.seed < 0):
-        p.error("--repeats and --frames must be at least 1, and --seed at least 0")
+    if a.tb_repeats is None:
+        a.tb_repeats = a.repeats
+    if a.repeats < 1 or a.frames < 1 or min(a.tb_repeats, a.pause, a.seed or 0) < 0:
+        p.error("--repeats and --frames must be at least 1, and --tb-repeats, --pause, and --seed at least 0")
     seed = gen.secrets.randbelow(2**31) if a.seed is None else a.seed
     binary = os.path.abspath(a.binary) if os.path.isfile(a.binary) else None
     if a.mode == "quick" and not binary:
@@ -1171,7 +1189,7 @@ def main():
                 rows.append(size)
                 for name in a.corpora:
                     c = corpus(*name.split("-"))
-                    bench_corpus(rows, rep, target, c, a.repeats, a.frames, a.results)
+                    bench_corpus(rows, rep, target, c, a)
                     if c["path"] in made:  # stress corpora are large, so drop each one as soon as it is done
                         made.remove(c["path"])
                         discard(c["path"])
@@ -1182,6 +1200,7 @@ def main():
     finally:
         for path in made:
             discard(path)
+    res["environment"]["load average at end"] = round(os.getloadavg()[0], 2)
     res["ok"] = rep.ok and all(r["tensorboard"] or r["tensorblood"] for r in rows)
     base = os.path.join(a.results, a.mode)
     with open(base + ".json", "w") as f:

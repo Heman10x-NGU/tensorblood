@@ -28,6 +28,7 @@ struct vw_Skin {
     page: ui.StyleId
     panel: ui.StyleId
     card: ui.StyleId
+    line: ui.StyleId
     tip: ui.StyleId
     clip: ui.StyleId
 }
@@ -70,6 +71,7 @@ fn vw_skin(mut v: ui.View<Msg>) -> vw_Skin {
         page: vw_plate(mut v, vw_BG, 0.0)
         panel: vw_plate(mut v, vw_PANEL, 0.0)
         card: vw_plate(mut v, vw_PANEL, 1.0)
+        line: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(vw_LINE, 1.0)), corners: .Sharp })
         tip: vw_plate(mut v, 0x000000u32, 1.0)
         clip: v.style(ui.Style { clip_children: true, corners: .Sharp })
     }
@@ -240,7 +242,7 @@ fn vw_hits(a: App) -> Vec<vw_Hit> {
 /// The most ticks that fit on the x and y axis of a plot, for `tb_core.ticks`. Grid lines must use the same
 /// numbers, or they will not line up with the labels.
 pub fn tick_budget(r: TileRect) -> (u64, u64) {
-    (std.num.max((r.w / 84.0).to_u64(), 2), std.num.max((r.h / 40.0).to_u64(), 2))
+    (std.num.max(std.f32.round(r.w / 84.0).to_u64(), 2), std.num.max((r.h / 40.0).to_u64(), 2))
 }
 
 /// For `ui.Cmds.focus`, when `Msg.FilterFocus` arrives.
@@ -276,7 +278,8 @@ fn vw_status(a: App, sk: vw_Skin, mut v: ui.View<Msg>) {
     let stats = "${a.store.runs.len()} RUNS  ${a.store.tags.len()} TAGS  ${vw_count(points)} PTS"
     let load = if a.loading > 0 { "LOADING ${a.loading}" } else { "" }
     let warn = if corrupt + bad > 0 { "${corrupt} CORRUPT  ${bad} BAD LINES" } else { "" }
-    let time = "${std.text.fmt_f64_fixed(a.frame_us.to_f64() / 1000.0, 1)} MS"
+    // Nothing is shown before the first frame has been timed.
+    let time = if a.frame_us > 0 { "${std.text.fmt_f64_fixed(a.frame_us.to_f64() / 1000.0, 1)} MS" } else { "" }
     // Fixed widths, so the text can never push a neighbor out of the window.
     let used = 96.0
     for n in [stats.len(), load.len(), warn.len(), time.len()] { if n > 0 { used += n.to_f32() * 7.0 + 12.0 } }
@@ -287,7 +290,7 @@ fn vw_status(a: App, sk: vw_Skin, mut v: ui.View<Msg>) {
         if warn.len() > 0 { v.text_box("warn", warn, .Fixed(warn.len().to_f32() * 7.0), .Fixed(20.0), sk.red) }
         if load.len() > 0 { v.text_box("load", load, .Fixed(load.len().to_f32() * 7.0), .Fixed(20.0), sk.hot) }
         v.text_box("stats", stats, .Fixed(stats.len().to_f32() * 7.0), .Fixed(20.0), sk.text)
-        v.text_box("time", time, .Fixed(time.len().to_f32() * 7.0), .Fixed(20.0), sk.dim)
+        if time.len() > 0 { v.text_box("time", time, .Fixed(time.len().to_f32() * 7.0), .Fixed(20.0), sk.dim) }
     }
 }
 
@@ -426,6 +429,13 @@ fn vw_x_label(a: App, x: f64, gap: f64, range: f64) -> str { if a.xaxis is .Wall
 
 fn vw_gap(ticks: Vec<f64>) -> f64 { if ticks.len() > 1 { std.f64.abs(ticks[1] - ticks[0]) } else { 0.0 } }
 
+/// The left and right outline of a card's top or bottom strip, and its horizontal one, `y` points down.
+fn vw_edges(sk: vw_Skin, w: f32, h: f32, y: f32, mut v: ui.View<Msg>) {
+    v.rect("left", ui.Box { w: .Fixed(1.0), h: .Fixed(h), style: sk.line })
+    v.row("right_at", ui.Box { w: .Fixed(w), h: .Fixed(h), pad: vw_pad(w - 1.0, 0.0) }) { mut v => v.rect("right", ui.Box { w: .Fixed(1.0), h: .Fixed(h), style: sk.line }) }
+    v.col("edge_at", ui.Box { w: .Fixed(w), h: .Fixed(y + 1.0), pad: vw_pad(0.0, y) }) { mut v => v.rect("edge", ui.Box { w: .Fixed(w), h: .Fixed(1.0), style: sk.line }) }
+}
+
 fn vw_card(a: App, sk: vw_Skin, g: ss_Grid, t: u64, hits: [vw_Hit], mut v: ui.View<Msg>) {
     let r = a.tiles[t]
     let tag = a.tile_tags[t]
@@ -436,13 +446,18 @@ fn vw_card(a: App, sk: vw_Skin, g: ss_Grid, t: u64, hits: [vw_Hit], mut v: ui.Vi
     let ys: Vec<f64> = []
     if vp.x0 < vp.x1 { tb_core.ticks(vp.x0, vp.x1, nx, .Linear, mut xs) }
     if vp.y0 < vp.y1 { tb_core.ticks(vp.y0, vp.y1, ny, a.yscale, mut ys) }
-    v.col_ix(t, ui.Box { w: .Fixed(g.card_w), h: .Fixed(g.card_h), style: sk.card }) { mut v =>
-        v.row("head", ui.Box { w: .Fixed(g.card_w), h: .Fixed(ss_GUT_T), align: .Center, pad: vw_pad(8.0, 0.0) }) { mut v =>
-            v.text_box("tag", vw_tag(a, tag, vw_chars(g.card_w - 72.0)), .Fixed(g.card_w - 66.0), .Fixed(20.0), sk.text)
-            v.button_box("expand", if big { "CLOSE" } else { "OPEN" }, .Fixed(50.0), .Fixed(16.0), sk.button, .Expand { tag: if big { .None } else { .Some(tag) } })
+    v.col_ix(t, ui.Box { w: .Fixed(g.card_w), h: .Fixed(g.card_h), style: sk.clip }) { mut v =>
+        // The outline is thin strips: a bordered box would shade every pixel of the card.
+        v.stack("top", ui.Box { w: .Fixed(g.card_w), h: .Fixed(ss_GUT_T), style: sk.panel }) { mut v =>
+            vw_edges(sk, g.card_w, ss_GUT_T, 0.0, mut v)
+            v.row("head", ui.Box { w: .Fixed(g.card_w), h: .Fixed(ss_GUT_T), align: .Center, pad: vw_pad(8.0, 0.0) }) { mut v =>
+                v.text_box("tag", vw_tag(a, tag, vw_chars(g.card_w - 72.0)), .Fixed(g.card_w - 66.0), .Fixed(20.0), sk.text)
+                v.button_box("expand", if big { "CLOSE" } else { "OPEN" }, .Fixed(50.0), .Fixed(16.0), sk.button, .Expand { tag: if big { .None } else { .Some(tag) } })
+            }
         }
         v.row("mid", ui.Box { w: .Fixed(g.card_w), h: .Fixed(r.h) }) { mut v =>
-            v.stack("ys", ui.Box { w: .Fixed(ss_GUT_L), h: .Fixed(r.h) }) { mut v =>
+            v.stack("ys", ui.Box { w: .Fixed(ss_GUT_L), h: .Fixed(r.h), style: sk.panel }) { mut v =>
+                v.rect("left", ui.Box { w: .Fixed(1.0), h: .Fixed(r.h), style: sk.line })
                 for i in 0..ys.len() {
                     let .Some(q) = tb_core.to_px(vp, r.w.to_u32(), r.h.to_u32(), vp.x0, ys[i]) else { continue }
                     if !(q.y >= 0.0 && q.y <= r.h) { continue }
@@ -462,10 +477,14 @@ fn vw_card(a: App, sk: vw_Skin, g: ss_Grid, t: u64, hits: [vw_Hit], mut v: ui.Vi
                 v.canvas("over", ui.Size { w: r.w, h: r.h }, |mut c, _| { vw_overlay(a, t, hits, mut c) })
             }
             v.on_input(|move e| vw_pointer(a, t.to_u32(), move e))
+            v.rect("gutter", ui.Box { w: .Fixed(ss_GUT_R - 1.0), h: .Fixed(r.h), style: sk.panel })
+            v.rect("right", ui.Box { w: .Fixed(1.0), h: .Fixed(r.h), style: sk.line })
         }
         // The labels share the full card width, so the first one can sit centered under the plot's left edge.
-        v.stack("low", ui.Box { w: .Fixed(g.card_w), h: .Fixed(ss_GUT_B) }) { mut v =>
+        v.stack("low", ui.Box { w: .Fixed(g.card_w), h: .Fixed(ss_GUT_B), style: sk.panel }) { mut v =>
+            vw_edges(sk, g.card_w, ss_GUT_B, ss_GUT_B - 1.0, mut v)
             v.text_box("unit", match a.xaxis { .Step => "  STEP", .Relative => "  HOURS", .Wall => "  UTC" }, .Fixed(ss_GUT_L), .Fixed(14.0), sk.unit)
+            let end: f32 = 0.0
             for i in 0..xs.len() {
                 let label = vw_fit(vw_x_label(a, xs[i], vw_gap(xs), vp.x1 - vp.x0), 14)
                 let w = label.len().to_f32() * 6.0 + 4.0
@@ -473,6 +492,8 @@ fn vw_card(a: App, sk: vw_Skin, g: ss_Grid, t: u64, hits: [vw_Hit], mut v: ui.Vi
                 // A label that cannot be centered on its tick is left out: a shifted one would lie.
                 if !(px >= 0.0 && px <= r.w && px + w * 0.5 <= r.w + ss_GUT_R && w * 0.5 - px <= 26.0) { continue }
                 let left = ss_GUT_L + px - w * 0.5
+                if left < end { continue }
+                end = left + w
                 v.row_ix(i, ui.Box { w: .Fixed(left + w), h: .Fixed(14.0), pad: vw_pad(left, 0.0) }) { mut v => v.text_box("n", label, .Fixed(w), .Fixed(14.0), sk.tick_x) }
             }
         }
@@ -482,19 +503,25 @@ fn vw_card(a: App, sk: vw_Skin, g: ss_Grid, t: u64, hits: [vw_Hit], mut v: ui.Vi
 fn vw_charts(a: App, sk: vw_Skin, w: f32, hits: [vw_Hit], mut v: ui.View<Msg>) {
     let .Some(g) = a.ss_grid_now() else {
         let why = if a.loading > 0 { "LOADING ${a.loading} RUNS" } else if a.store.tags.len() == 0 { "NO SCALARS FOUND" } else { "WINDOW TOO SMALL" }
-        v.col("empty", ui.Box { w: .Fixed(w), h: .Fill, pad: ui.Insets.all(16.0) }) { mut v => v.text_box("why", why, .Fill, .Fixed(20.0), sk.dim) }
+        v.col("empty", ui.Box { w: .Fixed(w), h: .Fill, pad: ui.Insets.all(16.0), style: sk.page }) { mut v => v.text_box("why", why, .Fill, .Fixed(20.0), sk.dim) }
         return
     }
-    v.col("grid", ui.Box { w: .Fixed(w), h: .Fill, gap: ss_GAP, pad: ui.Insets.all(ss_GAP), style: sk.clip }) { mut v =>
+    // The gaps are drawn as strips, because one fill behind the whole grid would cost more GPU time than the charts.
+    v.col("grid", ui.Box { w: .Fixed(w), h: .Fill, style: sk.clip }) { mut v =>
         for y in 0..g.rows {
-            v.row_ix(y, ui.Box { h: .Fixed(g.card_h), gap: ss_GAP }) { mut v =>
+            v.rect("gap${y}", ui.Box { w: .Fixed(w), h: .Fixed(ss_GAP), style: sk.page })
+            v.row_ix(y, ui.Box { w: .Fixed(w), h: .Fixed(g.card_h) }) { mut v =>
                 for x in 0..g.cols {
                     let t = y * g.cols + x
+                    v.rect("gap${x}", ui.Box { w: .Fixed(ss_GAP), h: .Fixed(g.card_h), style: sk.page })
                     // `tiles` is one `relayout` old, so it can be shorter than the grid.
                     if t < g.count && t < a.tiles.len() { vw_card(a, sk, g, t, hits, mut v) }
+                    else { v.rect("none${x}", ui.Box { w: .Fixed(g.card_w), h: .Fixed(g.card_h), style: sk.page }) }
                 }
+                v.rect("rest", ui.Box { w: .Fill, h: .Fixed(g.card_h), style: sk.page })
             }
         }
+        v.rect("rest", ui.Box { w: .Fixed(w), h: .Fill, style: sk.page })
     }
     // Outside a plot the wheel scrolls the grid.
     v.on_input(|move e| {
@@ -524,7 +551,7 @@ fn vw_hparams(a: App, sk: vw_Skin, w: f32, mut v: ui.View<Msg>) {
     let cell_w: f32 = 112.0
     let per = std.num.max(vw_chars((w - 32.0 - name_w) / cell_w * 7.0), 1)
     let blocks = (keys.len() + per - 1) / per
-    v.scroll("table", ui.Box { w: .Fixed(w), h: .Fill, pad: ui.Insets.all(16.0) }) { mut v =>
+    v.scroll("table", ui.Box { w: .Fixed(w), h: .Fill, pad: ui.Insets.all(16.0), style: sk.page }) { mut v =>
         v.text_box("note", if keys.len() == 0 { "NO HYPERPARAMETER DIFFERS ACROSS ${runs.len()} SHOWN RUNS" } else { "${keys.len()} HYPERPARAMETERS DIFFER ACROSS ${runs.len()} SHOWN RUNS" }, .Fill, .Fixed(24.0), sk.dim)
         for b in 0..blocks {
             let from = b * per
@@ -610,7 +637,9 @@ pub fn draw(a: App, mut v: ui.View<Msg>) {
     let near = std.num.min(all.len(), vw_HITS)
     let side = ss_side(a.win_w)
     let main_w = std.f32.max(a.win_w - side, 0.0)
-    v.stack("root", ui.Box { w: .Fixed(a.win_w), h: .Fixed(a.win_h), style: sk.page }) { mut v =>
+    // Every filled pixel costs GPU time even when something covers it, so no fill lies under the top bar, the sidebar,
+    // or a chart: each area paints its own background.
+    v.stack("root", ui.Box { w: .Fixed(a.win_w), h: .Fixed(a.win_h), style: sk.clip }) { mut v =>
         v.key(.Char { ch: 0x2Fu32 }, ui.Mods {}, .FilterFocus)
         v.key(.Char { ch: 0x71u32 }, ui.Mods { cmd: true }, .Quit)
         v.key(.PageDown, ui.Mods {}, .ScrollTiles { rows: 1 })

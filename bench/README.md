@@ -30,7 +30,9 @@ Each run writes `bench/data/<mode>.json` and `bench/data/<mode>.md`. A number th
 .bench-venv/bin/python bench/bench_vs_tensorboard.py --full --corpora medium-noisy
 ```
 
-Run `--full` alone on an idle machine. The report records the load average at the start, so a busy machine is visible in the results.
+To save time, run TensorBoard fewer times with `--tb-repeats 2`, or skip it with `--tb-repeats 0`. Its cells are then `null`. On a computer without a fan, `--pause 10` rests before each timed run, because heat slows both programs. `--frames` sets the length of the panning sweep.
+
+Run `--full` alone on an idle machine. The report records the load average at the start and at the end, so a busy machine is visible in the results.
 
 ## Corpora
 
